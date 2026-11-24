@@ -9,7 +9,7 @@ import structlog
 from anyio import TASK_STATUS_IGNORED, Event, Lock, create_task_group, open_file, sleep
 from anyio.abc import TaskStatus
 from fastapi import HTTPException, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from jupyverse_api import App
 from jupyverse_api.main import Lifespan
 from jupyverse_auth import Auth, User
@@ -20,14 +20,17 @@ from jupyverse_kernels import Kernels, KernelsConfig
 from jupyverse_kernels.models import (
     CreateSession,
     Execution,
+    ExecutionBatch,
     Kernel,
     KernelInfo,
     Notebook,
     Session,
 )
 from jupyverse_yjs import Yjs
+from pycrdt import Map
 from starlette.requests import Request
 
+from .execution import ExecutionSequence, source_hash
 from .kernel_driver.driver import KernelDriver
 from .kernel_driver.kernelspec import find_kernelspec, kernelspec_dirs
 from .kernel_driver.paths import jupyter_runtime_dir
@@ -66,6 +69,9 @@ class _Kernels(Kernels):
         self._app = app
         self.stop_event = Event()
         self._stop_lock = Lock()
+        self._execution_driver_lock = Lock()
+        self.execution_sequence_timeout = 10
+        self._execution_sequences: dict[tuple[str, str, str], ExecutionSequence] = {}
         self.kernel_factories: dict[str, KernelFactory] = {}
 
     async def start(self, *, task_status: TaskStatus[None] = TASK_STATUS_IGNORED) -> None:
@@ -192,9 +198,7 @@ class _Kernels(Kernels):
         user: User,
     ):
         kernel_id = self.sessions[session_id].kernel.id
-        kernel_server = kernels[kernel_id]["server"]
-        await kernel_server.stop()
-        del kernels[kernel_id]
+        await self._stop_kernel(kernel_id)
         if kernel_id in self.kernel_id_to_connection_file:
             del self.kernel_id_to_connection_file[kernel_id]
         del self.sessions[session_id]
@@ -240,8 +244,7 @@ class _Kernels(Kernels):
                 if old_kernel_id != kernel_id and old_kernel_id in kernels:
                     still_used = any(s.kernel.id == old_kernel_id for s in self.sessions.values())
                     if not still_used:
-                        await kernels[old_kernel_id]["server"].stop()
-                        del kernels[old_kernel_id]
+                        await self._stop_kernel(old_kernel_id)
                         if old_kernel_id in self.kernel_id_to_connection_file:
                             del self.kernel_id_to_connection_file[old_kernel_id]
         return session
@@ -367,20 +370,24 @@ class _Kernels(Kernels):
         kernel_id,
         user: User,
     ):
-        if kernel_id in kernels:
+        async with self._execution_driver_lock:
+            kernel = kernels.get(kernel_id)
+            if kernel is None:
+                logger.warning("Cannot restart unknown kernel", kernel_id=kernel_id)
+                return
             logger.info("Restarting kernel", kernel_id=kernel_id)
-            kernel = kernels[kernel_id]
+            if kernel["driver"] is not None:
+                driver = kernel["driver"]
+                kernel["driver"] = None
+                await driver.stop()
             await self.task_group.start(kernel["server"].restart)
-            result = {
+            return {
                 "id": kernel_id,
                 "name": kernel["name"],
                 "connections": kernel["server"].connections,
                 "last_activity": kernel["server"].last_activity["date"],
                 "execution_state": kernel["server"].last_activity["execution_state"],
             }
-            return result
-
-        logger.warning("Cannot restart unknown kernel", kernel_id=kernel_id)
 
     async def execute_cell(
         self,
@@ -389,33 +396,142 @@ class _Kernels(Kernels):
         user: User,
     ):
         if self.yjs is None:
-            raise RuntimeError("Cannot execute without a Yjs plugin.")
+            raise HTTPException(400, "Notebook execution requires collaboration")
 
-        r = await request.json()
-        execution = Execution(**r)
-        if kernel_id in kernels:
-            room = await self.yjs.get_room(execution.document_id)
-            ynotebook = room.jupyter_ydoc
-            ycells = [ycell for ycell in ynotebook.ycells if ycell["id"] == execution.cell_id]
-            if not ycells:
-                raise RuntimeError(f"No cell with ID: {execution.cell_id}")
+        execution: Execution | ExecutionBatch
+        try:
+            body = await request.json()
+            if isinstance(body, dict) and "cell_id" in body and "cells" not in body:
+                execution = Execution.model_validate(body)
+            else:
+                execution = ExecutionBatch.model_validate(body)
+        except ValueError as exc:
+            raise HTTPException(400, "Invalid execution request") from exc
 
-            ycell = ycells[0]
-            del ycell["outputs"][:]
+        document_id = execution.document_id
+        prefix = "json:notebook:"
+        if not document_id.startswith(prefix) or document_id == prefix:
+            raise HTTPException(400, "Invalid notebook document ID")
+        try:
+            room = await self.yjs.get_room(document_id)
+        except (AssertionError, ExceptionGroup, LookupError, HTTPException, OSError) as exc:
+            raise HTTPException(400, "Could not open notebook room") from exc
 
-            kernel = kernels[kernel_id]
-            if not kernel["driver"]:
-                kernel["driver"] = driver = KernelDriver(
-                    default_kernel_factory=self.default_kernel_factory,
-                    kernelspec_path=Path(find_kernelspec(kernel["name"])).as_posix(),
-                    write_connection_file=False,
-                    connection_file=kernel["server"].kernel.connection_file,
-                    yjs=self.yjs,
+        notebook = room.jupyter_ydoc
+        if not hasattr(notebook, "ycells"):
+            raise HTTPException(400, "Document is not a notebook")
+        if isinstance(execution, ExecutionBatch):
+            if execution.sequence is not None and not execution.client_id:
+                raise HTTPException(400, "sequence requires client_id")
+            room_kernel_id = next(
+                (
+                    session.kernel.id
+                    for session in self.sessions.values()
+                    if session.path == notebook.path and session.kernel.id in kernels
+                ),
+                None,
+            )
+            if room_kernel_id is None:
+                raise HTTPException(400, "Notebook room is not connected to a kernel")
+            # Batch requests execute on the kernel attached to the notebook room.
+            kernel_id = room_kernel_id
+
+        sequence = None
+        release = room.retain()
+        enqueued = False
+        try:
+            await self._ensure_execution_driver(kernel_id)
+            if isinstance(execution, ExecutionBatch) and execution.sequence is not None:
+                assert execution.client_id is not None
+                sequence = await self._wait_for_sequence(
+                    (kernel_id, document_id, execution.client_id), execution.sequence
                 )
-                await self.task_group.start(driver.start)
-            driver = kernel["driver"]
+                if sequence.reset_reason is not None:
+                    return JSONResponse(
+                        {"error": "session_reset", "reason": sequence.reset_reason},
+                        status_code=409,
+                    )
+            driver = kernels.get(kernel_id, {}).get("driver")
+            if driver is None:
+                raise HTTPException(400, "Notebook kernel is unavailable")
+            cells = {cell["id"]: cell for cell in notebook.ycells}
+            batch: list[tuple[Map, str]] = []
+            requests = (
+                [(cell.cell_id, cell.source_hash) for cell in execution.cells]
+                if isinstance(execution, ExecutionBatch)
+                else [(execution.cell_id, None)]
+            )
+            for cell_id, expected in requests:
+                cell = cells.get(cell_id)
+                if cell is None or cell["cell_type"] != "code":
+                    raise HTTPException(400, f"Unknown code cell: {cell_id}")
+                source = str(cell["source"])
+                if expected is not None and source_hash(source) != expected:
+                    return JSONResponse(
+                        {"error": "source_mismatch", "cell_id": cell_id}, status_code=409
+                    )
+                batch.append((cell, source))
+            driver.enqueue(batch, release)
+            enqueued = True
+            if isinstance(execution, ExecutionBatch):
+                logger.debug(
+                    "Queued notebook execution",
+                    document_id=document_id,
+                    request_id=execution.request_id,
+                    kernel_id=kernel_id,
+                )
+        finally:
+            if not enqueued:
+                release()
+            if sequence is not None and sequence.reset_reason is None:
+                sequence.advance()
 
-            await driver.execute(ycell, wait_for_executed=False)
+    async def _ensure_execution_driver(self, kernel_id: str) -> None:
+        async with self._execution_driver_lock:
+            kernel = kernels.get(kernel_id)
+            if kernel is None or kernel["server"] is None:
+                raise HTTPException(400, "Notebook room is not connected to a kernel")
+            if kernel["driver"] is None:
+                try:
+                    driver = KernelDriver(
+                        default_kernel_factory=self.default_kernel_factory,
+                        kernelspec_path=find_kernelspec(kernel["name"]),
+                        write_connection_file=False,
+                        connection_file=kernel["server"].kernel.connection_file,
+                        yjs=self.yjs,
+                    )
+                    await self.task_group.start(driver.start, 10)
+                except (AttributeError, ExceptionGroup, OSError, RuntimeError) as exc:
+                    raise HTTPException(400, "Could not start notebook execution worker") from exc
+                kernel["driver"] = driver
+
+    async def _wait_for_sequence(self, key: tuple[str, str, str], number: int) -> ExecutionSequence:
+        sequence = self._execution_sequences.setdefault(key, ExecutionSequence())
+        if number == 0 and (sequence.next or sequence.reset_reason):
+            if sequence.reset_reason is None:
+                sequence.reset("reset")
+            sequence = self._execution_sequences[key] = ExecutionSequence()
+
+        with anyio.move_on_after(self.execution_sequence_timeout) as timeout:
+            while number > sequence.next and sequence.reset_reason is None:
+                await sequence.changed.wait()
+        if timeout.cancel_called and sequence.reset_reason is None:
+            sequence.reset("timeout")
+        if sequence.reset_reason is not None:
+            return sequence
+        if number < sequence.next:
+            raise HTTPException(400, "Sequence number already handled")
+        return sequence
+
+    async def _stop_kernel(self, kernel_id: str) -> None:
+        async with self._execution_driver_lock:
+            for key in [key for key in self._execution_sequences if key[0] == kernel_id]:
+                self._execution_sequences.pop(key).reset("reset")
+            kernel = kernels.pop(kernel_id, None)
+            if kernel is not None:
+                if kernel["driver"] is not None:
+                    await kernel["driver"].stop()
+                await kernel["server"].stop()
 
     async def get_kernel(
         self,
@@ -440,8 +556,7 @@ class _Kernels(Kernels):
     ):
         logger.info("Stopping kernel", kernel_id=kernel_id)
         if kernel_id in kernels:
-            await kernels[kernel_id]["server"].stop()
-            del kernels[kernel_id]
+            await self._stop_kernel(kernel_id)
         for session_id in [k for k, v in self.sessions.items() if v.kernel.id == kernel_id]:
             del self.sessions[session_id]
         return Response(status_code=HTTPStatus.NO_CONTENT.value)

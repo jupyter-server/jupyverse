@@ -53,6 +53,14 @@ class Kernel(ABC):
         task_status: TaskStatus[None] = TASK_STATUS_IGNORED,
     ) -> None: ...
 
+    async def start_client(
+        self,
+        *,
+        task_status: TaskStatus[None] = TASK_STATUS_IGNORED,
+    ) -> None:
+        """Start the kernel client for server-side execution."""
+        await self.start(task_status=task_status)
+
     @abstractmethod
     async def stop(self) -> None: ...
 

@@ -58,6 +58,12 @@ class KernelSubprocess(Kernel):
         self._stopped = Event()
 
     async def start(self, *, task_status: TaskStatus[None] = TASK_STATUS_IGNORED) -> None:
+        await self._start(True, task_status)
+
+    async def start_client(self, *, task_status: TaskStatus[None] = TASK_STATUS_IGNORED) -> None:
+        await self._start(False, task_status)
+
+    async def _start(self, launch_kernel: bool, task_status: TaskStatus[None]) -> None:
         async with (
             self._to_shell_send_stream,
             self._to_shell_receive_stream,
@@ -74,61 +80,8 @@ class KernelSubprocess(Kernel):
             self._from_iopub_send_stream,
             self._from_iopub_receive_stream,
         ):
-            async with await open_file(self.kernelspec_path, encoding="utf-8") as f:
-                contents = await f.read()
-            kernelspec = json.loads(contents)
-            launch_kernel_cmd = [
-                s.format(connection_file=self.connection_file) for s in kernelspec["argv"]
-            ]
-            # Merge the kernelspec `env` over the inherited one, expanding
-            # variable references (e.g. "$PATH") like a shell would.
-            kernel_env = dict(os.environ)
-            for key, value in kernelspec.get("env", {}).items():
-                kernel_env[key] = os.path.expandvars(value) if isinstance(value, str) else value
-            if self.capture_output:
-                stdout = subprocess.DEVNULL
-                stderr = subprocess.STDOUT
-            else:
-                stdout = None
-                stderr = None
-            kernel_cwd = self.kernel_cwd if self.kernel_cwd else None
-            kernelenv = ""
-            if self.kernelenv_path:
-                path = anyio.Path(self.kernelenv_path)
-                if await path.is_file():
-                    kernelenv = await path.read_text(encoding="utf-8")
-            if kernelenv:
-                import yaml  # type: ignore[import-untyped]
-
-                env_name = yaml.load(kernelenv, Loader=yaml.CLoader)["name"]
-                cmd = f"micromamba create -f {self.kernelenv_path} --yes"
-                result = await run_process(cmd)
-                if result.returncode == 0:
-                    cmd = (
-                        """bash -c 'eval "$(micromamba shell hook --shell bash)";"""
-                        + f"micromamba activate {env_name};"
-                        + " ".join(launch_kernel_cmd)
-                        + "' & echo $!"
-                    )
-                    process = await open_process(cmd, env=kernel_env)
-                    assert process.stdout is not None
-                    async for text in TextReceiveStream(process.stdout):
-                        self._pid = int(text)
-                        break
-            else:
-                if launch_kernel_cmd and launch_kernel_cmd[0] in {
-                    "python",
-                    f"python{sys.version_info[0]}",
-                    "python" + ".".join(map(str, sys.version_info[:2])),
-                }:
-                    launch_kernel_cmd[0] = sys.executable
-                self._process = await open_process(
-                    launch_kernel_cmd,
-                    stdout=stdout,
-                    stderr=stderr,
-                    cwd=kernel_cwd,
-                    env=kernel_env,
-                )
+            if launch_kernel:
+                await self._launch()
 
             assert self.connection_cfg is not None
             identity = uuid.uuid4().hex.encode("ascii")
@@ -140,6 +93,63 @@ class KernelSubprocess(Kernel):
             self.iopub_channel = connect_channel("iopub", self.connection_cfg)
 
             await self._run(task_status)
+
+    async def _launch(self) -> None:
+        async with await open_file(self.kernelspec_path, encoding="utf-8") as f:
+            contents = await f.read()
+        kernelspec = json.loads(contents)
+        launch_kernel_cmd = [
+            s.format(connection_file=self.connection_file) for s in kernelspec["argv"]
+        ]
+        # Merge the kernelspec `env` over the inherited one, expanding
+        # variable references (e.g. "$PATH") like a shell would.
+        kernel_env = dict(os.environ)
+        for key, value in kernelspec.get("env", {}).items():
+            kernel_env[key] = os.path.expandvars(value) if isinstance(value, str) else value
+        if self.capture_output:
+            stdout = subprocess.DEVNULL
+            stderr = subprocess.STDOUT
+        else:
+            stdout = None
+            stderr = None
+        kernel_cwd = self.kernel_cwd if self.kernel_cwd else None
+        kernelenv = ""
+        if self.kernelenv_path:
+            path = anyio.Path(self.kernelenv_path)
+            if await path.is_file():
+                kernelenv = await path.read_text(encoding="utf-8")
+        if kernelenv:
+            import yaml  # type: ignore[import-untyped]
+
+            env_name = yaml.load(kernelenv, Loader=yaml.CLoader)["name"]
+            cmd = f"micromamba create -f {self.kernelenv_path} --yes"
+            result = await run_process(cmd)
+            if result.returncode == 0:
+                cmd = (
+                    """bash -c 'eval "$(micromamba shell hook --shell bash)";"""
+                    + f"micromamba activate {env_name};"
+                    + " ".join(launch_kernel_cmd)
+                    + "' & echo $!"
+                )
+                process = await open_process(cmd, env=kernel_env)
+                assert process.stdout is not None
+                async for text in TextReceiveStream(process.stdout):
+                    self._pid = int(text)
+                    break
+        else:
+            if launch_kernel_cmd and launch_kernel_cmd[0] in {
+                "python",
+                f"python{sys.version_info[0]}",
+                "python" + ".".join(map(str, sys.version_info[:2])),
+            }:
+                launch_kernel_cmd[0] = sys.executable
+            self._process = await open_process(
+                launch_kernel_cmd,
+                stdout=stdout,
+                stderr=stderr,
+                cwd=kernel_cwd,
+                env=kernel_env,
+            )
 
     async def _run(self, task_status):
         async with (
@@ -170,7 +180,7 @@ class KernelSubprocess(Kernel):
                 if self.write_connection_file:
                     path = anyio.Path(self.connection_file)
                     await path.unlink(missing_ok=True)
-            else:
+            elif self._pid is not None:
                 os.kill(self._pid, signal.SIGTERM)
 
             tg.cancel_scope.cancel()

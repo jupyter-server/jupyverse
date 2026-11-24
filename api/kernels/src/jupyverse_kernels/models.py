@@ -1,4 +1,6 @@
-from pydantic import BaseModel
+from typing import Annotated
+
+from pydantic import BaseModel, Field, StrictInt, StrictStr
 
 
 class KernelInfo(BaseModel):
@@ -33,6 +35,19 @@ class Session(BaseModel):
     type: str
     kernel: Kernel
     notebook: Notebook
+
+
+class CellExecution(BaseModel):
+    cell_id: str
+    source_hash: StrictStr
+
+
+class ExecutionBatch(BaseModel):
+    document_id: Annotated[str, Field(min_length=1)]
+    cells: Annotated[list[CellExecution], Field(min_length=1)]
+    client_id: str | None = None
+    sequence: Annotated[StrictInt, Field(ge=0)] | None = None
+    request_id: str | None = None
 
 
 class Execution(BaseModel):
