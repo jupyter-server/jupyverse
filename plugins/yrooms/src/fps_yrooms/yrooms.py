@@ -219,6 +219,9 @@ class YRoom(_YRoom):
                 assert file_path is not None
                 kwargs["file_path"] = file_path
                 await sleep(self._config.document_cleanup_delay)
+                while self._retained:
+                    await self.wait_until_released()
+                    await sleep(self._config.document_save_delay)
             await super().close()
             logger.info("Closed collaboration room", **kwargs)
 

@@ -39,6 +39,9 @@ class YRoom(ABC, AsyncContextManagerMixin):
         self._doc: Doc = Doc() if doc is None else doc
         self._clients: set[AsyncChannel] = set()
         self._close_event = Event()
+        self._retained = 0
+        self._released = Event()
+        self._released.set()
 
     @property
     def clients(self) -> set[AsyncChannel]:
@@ -138,7 +141,25 @@ class YRoom(ABC, AsyncContextManagerMixin):
         if not self._clients:
             self.task_group.start_soon(self.close)
 
+    def retain(self) -> Callable[[], None]:
+        """Keep the document available until the returned release is called."""
+        if not self._retained:
+            self._released = Event()
+        self._retained += 1
+
+        def release() -> None:
+            self._retained -= 1
+            if not self._retained:
+                self._released.set()
+
+        return release
+
+    async def wait_until_released(self) -> None:
+        while self._retained:
+            await self._released.wait()
+
     async def close(self) -> None:
+        await self.wait_until_released()
         self._close_event.set()
 
     @abstractmethod

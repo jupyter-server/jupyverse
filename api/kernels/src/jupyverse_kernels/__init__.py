@@ -250,6 +250,12 @@ class KernelsConfig(Config):
         default=None,
     )
     require_yjs: bool = False
+    execution_sequence_timeout: float = Field(
+        default=10,
+        gt=0,
+        allow_inf_nan=False,
+        description="Seconds to wait for an earlier notebook execution sequence number.",
+    )
     kernelenv_path: str = ""
     wait_for_kernelspec: bool = Field(
         description=(

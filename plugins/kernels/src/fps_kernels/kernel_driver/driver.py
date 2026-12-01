@@ -1,7 +1,10 @@
 import time
 import uuid
+from collections import Counter, deque
+from collections.abc import Callable
 from typing import Any
 
+import structlog
 from anyio import (
     TASK_STATUS_IGNORED,
     Event,
@@ -19,6 +22,11 @@ from pycrdt import Array, Map, Text
 
 from .kernelspec import find_kernelspec
 from .message import create_message, deserialize_message, feed_identities, serialize_message
+
+logger = structlog.get_logger()
+
+CellKey = tuple[str, str]
+QueuedCell = tuple[Map, str, CellKey]
 
 
 def deadline_to_timeout(deadline: float) -> float:
@@ -41,6 +49,7 @@ class KernelDriver:
     ) -> None:
         kernelspec_path = kernelspec_path or find_kernelspec(kernel_name)
         self.yjs = yjs
+        self.write_connection_file = write_connection_file
         if not kernelspec_path:
             raise RuntimeError("Could not find a kernel, maybe you forgot to install one?")
         self.kernel = default_kernel_factory(
@@ -57,6 +66,10 @@ class KernelDriver:
             *create_memory_object_stream[dict](max_buffer_size=1024)
         )
         self.stopped_event = Event()
+        self._batches: deque[tuple[list[QueuedCell], Callable[[], None]]] = deque()
+        self._queued = Event()
+        self._pending: Counter[CellKey] = Counter()
+        self._display_outputs: dict[str, list[tuple[CellKey, Array, int, dict[str, Any]]]] = {}
 
     async def restart(self, startup_timeout: float = float("inf")) -> None:
         self.task_group.cancel_scope.cancel()
@@ -76,6 +89,8 @@ class KernelDriver:
             await self._wait_for_ready(startup_timeout)
             self.listen_channels()
             tg.start_soon(self._handle_comms)
+            tg.start_soon(self._execute_batches)
+        self.stopped_event.set()
 
     async def start(
         self,
@@ -85,10 +100,14 @@ class KernelDriver:
     ) -> None:
         async with create_task_group() as tg:
             self.task_group = tg
-            await tg.start(self.kernel.start)
+            start_kernel = (
+                self.kernel.start if self.write_connection_file else self.kernel.start_client
+            )
+            await tg.start(start_kernel)
             await self._wait_for_ready(startup_timeout)
             self.listen_channels()
             self.task_group.start_soon(self._handle_comms)
+            self.task_group.start_soon(self._execute_batches)
             task_status.started()
         self.stopped_event.set()
 
@@ -99,6 +118,7 @@ class KernelDriver:
     async def stop(self) -> None:
         await self.kernel.stop()
         self.task_group.cancel_scope.cancel()
+        await self.stopped_event.wait()
 
     async def listen_iopub(self):
         while True:
@@ -120,28 +140,68 @@ class KernelDriver:
             if msg_id in self.execute_requests.keys():
                 await self.execute_requests[msg_id]["shell_msg"].send(msg)
 
-    async def execute(
-        self,
-        ycell: Map,
-        timeout: float = float("inf"),
-        msg_id: str = "",
-        wait_for_executed: bool = True,
-    ) -> None:
-        if ycell["cell_type"] != "code":
-            return
-        ycell["execution_state"] = "busy"
-        content = {"code": str(ycell["source"]), "silent": False}
+    def enqueue(self, batch: list[tuple[Map, str]], release: Callable[[], None]) -> None:
+        queued = [(cell, source, self._cell_key(cell)) for cell, source in batch]
+        with batch[0][0].doc.transaction():
+            for cell, _, key in queued:
+                self._pending[key] += 1
+                self._clear_outputs(cell)
+                cell["execution_state"] = "running"
+        self._batches.append((queued, release))
+        self._queued.set()
+
+    async def _execute_batches(self) -> None:
+        try:
+            while True:
+                await self._queued.wait()
+                while self._batches:
+                    cells, release = self._batches.popleft()
+                    batch = deque(cells)
+                    try:
+                        while batch:
+                            cell, source, key = batch.popleft()
+                            try:
+                                if "id" in cell:
+                                    await self._execute(cell, source, key)
+                            except Exception:
+                                logger.exception("Notebook cell execution failed")
+                            finally:
+                                self._finish_cell(cell, key)
+                    finally:
+                        for cell, _, key in batch:
+                            self._finish_cell(cell, key)
+                        release()
+                self._queued = Event()
+        finally:
+            for cells, release in self._batches:
+                for cell, _, key in cells:
+                    self._finish_cell(cell, key)
+                release()
+            self._batches.clear()
+
+    @staticmethod
+    def _cell_key(cell: Map) -> tuple[str, str]:
+        return cell.doc.guid, cell["id"]
+
+    def _finish_cell(self, cell: Map, key: CellKey) -> None:
+        self._pending[key] -= 1
+        if self._pending[key] == 0:
+            del self._pending[key]
+            if "id" in cell and cell["execution_state"] != "idle":
+                cell["execution_state"] = "idle"
+
+    async def _execute(self, cell: Map, source: str, key: CellKey) -> None:
+        # An earlier request for this cell may have emitted more output since enqueue.
+        if cell["outputs"]:
+            self._clear_outputs(cell)
+        content = {"code": source, "silent": False, "allow_stdin": False}
         msg = create_message(
             "execute_request", content, session_id=self.session_id, msg_id=str(self.msg_cnt)
         )
-        if msg_id:
-            msg["header"]["msg_id"] = msg_id
-        else:
-            msg_id = msg["header"]["msg_id"]
+        msg_id = msg["header"]["msg_id"]
         self.msg_cnt += 1
         msg_ser = serialize_message(msg, self.kernel.key, change_date_to_str=True)
-        await self.kernel.shell_stream.send(msg_ser)
-        self.execute_requests[msg_id] = {
+        streams = self.execute_requests[msg_id] = {
             "iopub_msg": StapledObjectStream(
                 *create_memory_object_stream[dict](max_buffer_size=1024)
             ),
@@ -149,47 +209,36 @@ class KernelDriver:
                 *create_memory_object_stream[dict](max_buffer_size=1024)
             ),
         }
-        if wait_for_executed:
-            deadline = time.time() + timeout
+        clear_pending = False
+        try:
+            await self.kernel.shell_stream.send(msg_ser)
             while True:
-                try:
-                    with fail_after(deadline_to_timeout(deadline)):
-                        msg = await self.execute_requests[msg_id]["iopub_msg"].receive()
-                except TimeoutError:
-                    error_message = f"Kernel didn't respond in {timeout} seconds"
-                    raise RuntimeError(error_message)
-                await self._handle_outputs(ycell["outputs"], msg)
-                if (
-                    msg["header"]["msg_type"] == "status"
-                    and msg["content"]["execution_state"] == "idle"
-                ):
+                msg = await streams["iopub_msg"].receive()
+                msg_type = msg["header"]["msg_type"]
+                if msg_type == "status" and msg["content"]["execution_state"] == "idle":
                     break
-            try:
-                with fail_after(deadline_to_timeout(deadline)):
-                    msg = await self.execute_requests[msg_id]["shell_msg"].receive()
-            except TimeoutError:
-                error_message = f"Kernel didn't respond in {timeout} seconds"
-                raise RuntimeError(error_message)
-            with ycell.doc.transaction():
-                ycell["execution_count"] = msg["content"]["execution_count"]
-                ycell["execution_state"] = "idle"
+                if "id" not in cell:
+                    continue
+                outputs = cell["outputs"]
+                if msg_type == "clear_output":
+                    clear_pending = msg["content"].get("wait", False)
+                    if not clear_pending:
+                        self._clear_outputs(cell)
+                elif msg_type in ("stream", "display_data", "execute_result", "error"):
+                    with outputs.doc.transaction():
+                        if clear_pending:
+                            self._clear_outputs(cell)
+                            clear_pending = False
+                await self._handle_outputs(cell, msg)
+            msg = await streams["shell_msg"].receive()
+            if "id" in cell:
+                with cell.doc.transaction():
+                    if "execution_count" in msg["content"]:
+                        cell["execution_count"] = msg["content"]["execution_count"]
+                    if self._pending[key] == 1:
+                        cell["execution_state"] = "idle"
+        finally:
             del self.execute_requests[msg_id]
-        else:
-            self.task_group.start_soon(lambda: self._handle_iopub(msg_id, ycell))
-
-    async def _handle_iopub(self, msg_id: str, ycell: Map) -> None:
-        while True:
-            msg = await self.execute_requests[msg_id]["iopub_msg"].receive()
-            await self._handle_outputs(ycell["outputs"], msg)
-            if (
-                msg["header"]["msg_type"] == "status"
-                and msg["content"]["execution_state"] == "idle"
-            ):
-                msg = await self.execute_requests[msg_id]["shell_msg"].receive()
-                with ycell.doc.transaction():
-                    ycell["execution_count"] = msg["content"]["execution_count"]
-                    ycell["execution_state"] = "idle"
-                break
 
     async def _handle_comms(self) -> None:
         if self.yjs is None or self.yjs.widgets is None:  # type: ignore
@@ -238,12 +287,27 @@ class KernelDriver:
                     return
             new_timeout = deadline_to_timeout(deadline)
 
-    async def _handle_outputs(self, outputs: Array, msg: dict[str, Any]):
+    def _clear_outputs(self, cell: Map) -> None:
+        key = self._cell_key(cell)
+        for display_id, targets in list(self._display_outputs.items()):
+            remaining = [target for target in targets if target[0] != key]
+            if remaining:
+                self._display_outputs[display_id] = remaining
+            else:
+                del self._display_outputs[display_id]
+        del cell["outputs"][:]
+
+    async def _handle_outputs(self, cell: Map, msg: dict[str, Any]):
+        outputs: Array = cell["outputs"]
         msg_type = msg["header"]["msg_type"]
         content = msg["content"]
         if msg_type == "stream":
             with outputs.doc.transaction():
-                if (not outputs) or (outputs[-1]["name"] != content["name"]):  # type: ignore
+                if (
+                    not outputs
+                    or outputs[-1]["output_type"] != "stream"
+                    or outputs[-1]["name"] != content["name"]
+                ):
                     outputs.append(
                         Map(
                             {
@@ -269,12 +333,33 @@ class KernelDriver:
             else:
                 output = {
                     "data": content["data"],
-                    "metadata": {},
+                    "metadata": content.get("metadata", {}),
                     "output_type": msg_type,
                 }
                 if msg_type == "execute_result":
                     output["execution_count"] = content["execution_count"]
+                index = len(outputs)
                 outputs.append(output)
+                display_id = content.get("transient", {}).get("display_id")
+                if display_id is not None:
+                    self._display_outputs.setdefault(display_id, []).append(
+                        (self._cell_key(cell), outputs, index, output)
+                    )
+        elif msg_type == "update_display_data":
+            display_id = content.get("transient", {}).get("display_id")
+            targets = self._display_outputs.get(display_id, [])
+            updated = []
+            for key, array, index, previous in targets:
+                if index < len(array) and array[index] == previous:
+                    output = {
+                        **previous,
+                        "data": content["data"],
+                        "metadata": content.get("metadata", {}),
+                    }
+                    array[index] = output
+                    updated.append((key, array, index, output))
+            if targets:
+                self._display_outputs[display_id] = updated
         elif msg_type == "error":
             outputs.append(
                 {
