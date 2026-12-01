@@ -104,6 +104,7 @@ async def test_execute(auth_mode, free_tcp_port, tmp_path):
                     "kernels": {
                         "config": {
                             "require_yjs": True,
+                            "execution_sequence_timeout": 0.1,
                         }
                     },
                 },
@@ -127,6 +128,7 @@ async def test_execute(auth_mode, free_tcp_port, tmp_path):
             },
         )
         response.raise_for_status()
+        kernel_id = response.json()["kernel"]["id"]
         # get the room ID for the document
         response = await http.put(
             f"{url}/api/collaboration/session/{path}",
@@ -152,12 +154,18 @@ async def test_execute(auth_mode, free_tcp_port, tmp_path):
                 while len(ynb.ycells) < 3:
                     await anyio.sleep(0.01)
 
-            endpoint = f"{url}/api/kernels/unused-path-kernel/execute"
+            endpoint = f"{url}/api/kernels/{kernel_id}/execute"
             cells = [
                 {"cell_id": cell["id"], "source_hash": source_hash(str(cell["source"]))}
                 for cell in ynb.ycells
             ]
             first_batch = {"document_id": document_id, "client_id": "test", "sequence": 0}
+
+            response = await http.post(
+                f"{url}/api/kernels/unused-path-kernel/execute",
+                json={**first_batch, "cells": cells[:1]},
+            )
+            assert response.status_code == 400
 
             response = await http.post(
                 endpoint,
@@ -169,6 +177,14 @@ async def test_execute(auth_mode, free_tcp_port, tmp_path):
             assert response.status_code == 409
             assert response.json() == {"error": "source_mismatch", "cell_id": cells[1]["cell_id"]}
             assert not ynb.ycells[0]["outputs"]
+
+            with anyio.fail_after(3):
+                response = await http.post(
+                    endpoint,
+                    json={**first_batch, "client_id": "waiting", "sequence": 1, "cells": cells[:1]},
+                )
+            assert response.status_code == 409
+            assert response.json() == {"error": "session_reset", "reason": "timeout"}
 
             response = await http.post(
                 endpoint, json={**first_batch, "sequence": 1, "cells": cells[:2]}

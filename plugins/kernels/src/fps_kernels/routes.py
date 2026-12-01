@@ -70,7 +70,6 @@ class _Kernels(Kernels):
         self.stop_event = Event()
         self._stop_lock = Lock()
         self._execution_driver_lock = Lock()
-        self.execution_sequence_timeout = 10
         self._execution_sequences: dict[tuple[str, str, str], ExecutionSequence] = {}
         self.kernel_factories: dict[str, KernelFactory] = {}
 
@@ -423,24 +422,19 @@ class _Kernels(Kernels):
         if isinstance(execution, ExecutionBatch):
             if execution.sequence is not None and not execution.client_id:
                 raise HTTPException(400, "sequence requires client_id")
-            room_kernel_id = next(
-                (
-                    session.kernel.id
-                    for session in self.sessions.values()
-                    if session.path == notebook.path and session.kernel.id in kernels
-                ),
-                None,
-            )
-            if room_kernel_id is None:
-                raise HTTPException(400, "Notebook room is not connected to a kernel")
-            # Batch requests execute on the kernel attached to the notebook room.
-            kernel_id = room_kernel_id
+            if not any(
+                session.path == notebook.path and session.kernel.id == kernel_id
+                for session in self.sessions.values()
+            ):
+                raise HTTPException(400, "Kernel is not associated with the notebook room")
 
         sequence = None
         release = room.retain()
         enqueued = False
         try:
             await self._ensure_execution_driver(kernel_id)
+            if kernel_id not in kernels:
+                raise HTTPException(400, "Notebook kernel is unavailable")
             if isinstance(execution, ExecutionBatch) and execution.sequence is not None:
                 assert execution.client_id is not None
                 sequence = await self._wait_for_sequence(
@@ -512,7 +506,7 @@ class _Kernels(Kernels):
                 sequence.reset("reset")
             sequence = self._execution_sequences[key] = ExecutionSequence()
 
-        with anyio.move_on_after(self.execution_sequence_timeout) as timeout:
+        with anyio.move_on_after(self.kernels_config.execution_sequence_timeout) as timeout:
             while number > sequence.next and sequence.reset_reason is None:
                 await sequence.changed.wait()
         if timeout.cancel_called and sequence.reset_reason is None:
@@ -527,11 +521,12 @@ class _Kernels(Kernels):
         async with self._execution_driver_lock:
             for key in [key for key in self._execution_sequences if key[0] == kernel_id]:
                 self._execution_sequences.pop(key).reset("reset")
-            kernel = kernels.pop(kernel_id, None)
+            kernel = self.kernels.pop(kernel_id, None)
             if kernel is not None:
                 if kernel["driver"] is not None:
                     await kernel["driver"].stop()
-                await kernel["server"].stop()
+                if kernel["server"] is not None:
+                    await kernel["server"].stop()
 
     async def get_kernel(
         self,
@@ -624,7 +619,7 @@ class _Kernels(Kernels):
                             list(self.kernel_id_to_connection_file.values()).index(path)
                         ]
                         del self.kernel_id_to_connection_file[kernel_id]
-                        del kernels[kernel_id]
+                        await self._stop_kernel(kernel_id)
                 elif change == Change.added:
                     try:
                         data = json.loads(Path(path).read_text(encoding="utf-8"))
