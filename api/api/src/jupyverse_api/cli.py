@@ -45,14 +45,19 @@ from fps.cli._cli import main as fps_main
 @click.option(
     "--host",
     type=str,
-    default="127.0.0.1",
     help="The host URL.",
 )
 @click.option(
     "--port",
     type=int,
-    default=8000,
     help="The host port.",
+)
+@click.option(
+    "--bind",
+    multiple=True,
+    metavar="ADDRESS",
+    help="Listen on HOST:PORT, unix:PATH, or fd://FD. Repeat for multiple addresses. "
+    "Cannot be combined with --host or --port.",
 )
 @click.option(
     "--websocket-permessage-deflate",
@@ -102,8 +107,8 @@ def main(
     help_all: bool = False,
     backend: str = "asyncio",
     open_browser: bool = False,
-    host: str = "127.0.0.1",
-    port: int = 8000,
+    host: str | None = None,
+    port: int | None = None,
     websocket_permessage_deflate: bool = False,
     set_: tuple[str, ...] = (),
     disable: tuple[str, ...] = (),
@@ -111,6 +116,7 @@ def main(
     query_param: tuple[str, ...] = (),
     timeout: float | None = None,
     stop_timeout: float = 1,
+    bind: tuple[str, ...] = (),
 ) -> None:
     query_params_dict = {}
     for qp in query_param:
@@ -121,8 +127,12 @@ def main(
     set_list: list[str] = list(set_)
     set_list.append(f"debug={debug}")
     set_list.append(f"open_browser={open_browser}")
-    set_list.append(f"host={host}")
-    set_list.append(f"port={port}")
+    if host is not None:
+        set_list.append(f"host={host}")
+    if port is not None:
+        set_list.append(f"port={port}")
+    if bind:
+        set_list.append(f"bind={json.dumps(bind)}")
     set_list.append(f"websocket_permessage_deflate={websocket_permessage_deflate}")
     set_list.append(f"allow_origins={allow_origins_str}")
     set_list.append(f"query_params={query_params_str}")
