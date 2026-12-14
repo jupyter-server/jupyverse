@@ -1,4 +1,5 @@
 import json
+from copy import deepcopy
 from html import escape
 from http import HTTPStatus
 from pathlib import Path
@@ -168,7 +169,7 @@ class _JupyterLab(JupyterLab):
         tree_path=None,
         mode="lab",
     ):
-        self.page_config.set(
+        _page_config = await self.page_config.get(
             appName="JupyterLab",
             appNamespace="lab",
             appUrl="/lab",
@@ -178,10 +179,10 @@ class _JupyterLab(JupyterLab):
             collaborative=collaborative,
             serverSideExecution=server_side_execution,
             devMode=dev_mode,
-            disabledExtensions=self.disabled_extensions,
+            disabledExtensions=self.disabled_extensions.copy(),
             exposeAppInBrowser=False,
             extraLabextensionsPath=[],
-            federated_extensions=self.federated_extensions,
+            federated_extensions=deepcopy(self.federated_extensions),
             rootUri=f"file://{CWD}",
             virtualDocumentsUri=f"file://{CWD / '.virtual_documents'}",
             fullAppUrl=f"{base_url}lab",
@@ -217,7 +218,6 @@ class _JupyterLab(JupyterLab):
             workspacesApiUrl="/lab/api/workspaces",
             wsUrl="",
         )
-        _page_config = await self.page_config.get()
         static_scripts = _render_static_scripts(
             self.static_lab_dir,
             _page_config["fullStaticUrl"],

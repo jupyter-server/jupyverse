@@ -1,4 +1,5 @@
 import json
+from copy import deepcopy
 from pathlib import Path
 
 import notebook_frontend
@@ -148,7 +149,7 @@ class _Notebook(Notebook):
         base_url="/",
     ):
         main_id = _get_main_id(notebook_dir, notebook_page)
-        self.page_config.set(
+        _page_config = await self.page_config.get(
             appName="Notebook",
             appNamespace="notebook",
             appSettingsDir=(lab.prefix_dir / "share" / "jupyter" / "lab" / "settings").as_posix(),
@@ -157,9 +158,9 @@ class _Notebook(Notebook):
             baseUrl=base_url,
             cacheFiles=True,
             collaborative=collaborative,
-            disabledExtensions=disabled_extensions,
+            disabledExtensions=disabled_extensions.copy(),
             extraLabextensionsPath=[],
-            federated_extensions=federated_extensions,
+            federated_extensions=deepcopy(federated_extensions),
             rootUri=f"file://{CWD}",
             virtualDocumentsUri=f"file://{CWD / '.virtual_documents'}",
             frontendUrl="/notebook/",
@@ -193,7 +194,6 @@ class _Notebook(Notebook):
             workspacesApiUrl="/lab/api/workspaces",
             wsUrl="",
         )
-        _page_config = await self.page_config.get()
         index = (
             INDEX_HTML.replace("PAGE_CONFIG", json.dumps(_page_config))
             .replace("MAIN_ID", main_id)

@@ -69,3 +69,19 @@ async def test_get_index_ignores_orphan_vendor_entrypoint(tmp_path):
 
     assert "/static/lab/main.current.js?v=current" in index
     assert "vendors-node_modules_whatwg-fetch_fetch_js" not in index
+
+
+async def test_get_index_isolates_extension_config(tmp_path, monkeypatch):
+    monkeypatch.setattr("fps_jupyterlab.routes._render_static_scripts", lambda *_: "")
+    jupyterlab = build_jupyterlab(tmp_path, tmp_path)
+    jupyterlab.federated_extensions = [{"name": "original"}]
+
+    async def customize(config):
+        config["disabledExtensions"].append("disabled")
+        config["federated_extensions"][0]["name"] = "custom"
+
+    jupyterlab.page_config.register(customize)
+    await jupyterlab.get_index("default", False, False, False)
+
+    assert jupyterlab.disabled_extensions == []
+    assert jupyterlab.federated_extensions == [{"name": "original"}]
