@@ -3,6 +3,8 @@ from typing import Any
 
 from fps import Module
 
+from .index_html import IndexHTML
+
 
 class PageConfig:
     def __init__(self) -> None:
@@ -25,3 +27,4 @@ class PageConfig:
 class PageConfigModule(Module):
     async def prepare(self):
         self.put(PageConfig())
+        self.put(IndexHTML())

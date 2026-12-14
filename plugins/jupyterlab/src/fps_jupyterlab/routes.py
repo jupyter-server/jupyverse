@@ -10,7 +10,7 @@ from jupyverse_api import App
 from jupyverse_auth import Auth, User
 from jupyverse_frontend import FrontendConfig
 from jupyverse_jupyterlab import JupyterLab, JupyterLabConfig
-from jupyverse_lab import Lab, PageConfig, parse_static_scripts
+from jupyverse_lab import IndexHTML, Lab, PageConfig, parse_static_scripts
 from starlette.requests import Request
 
 from .index import INDEX_HTML
@@ -63,6 +63,7 @@ class _JupyterLab(JupyterLab):
         frontend_config: FrontendConfig,
         lab: Lab,
         page_config: PageConfig,
+        index_html: IndexHTML,
     ) -> None:
         super().__init__(app, auth)
 
@@ -70,6 +71,7 @@ class _JupyterLab(JupyterLab):
         self.frontend_config = frontend_config
         self.lab = lab
         self.page_config = page_config
+        self.index_html = index_html
         lab.redirect_after_root = "lab"
 
         extensions_dir = lab.prefix_dir / "share" / "jupyter" / "labextensions"
@@ -225,4 +227,4 @@ class _JupyterLab(JupyterLab):
         index = INDEX_HTML.replace("PAGE_CONFIG", json.dumps(_page_config)).replace(
             "STATIC_SCRIPTS", static_scripts
         )
-        return index
+        return await self.index_html.get(index, _page_config)

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 from fps_jupyterlab.routes import _JupyterLab
-from jupyverse_lab import PageConfig
+from jupyverse_lab import IndexHTML, PageConfig
 
 pytestmark = pytest.mark.anyio
 
@@ -13,6 +13,7 @@ def build_jupyterlab(static_lab_dir, prefix_dir):
     jupyterlab.static_lab_dir = static_lab_dir
     jupyterlab._jupyterlab_module = SimpleNamespace(__version__="test")
     jupyterlab.page_config = PageConfig()
+    jupyterlab.index_html = IndexHTML()
     jupyterlab.lab = SimpleNamespace(prefix_dir=prefix_dir)
     jupyterlab.disabled_extensions = []
     jupyterlab.federated_extensions = []
@@ -47,7 +48,20 @@ async def test_get_index_uses_manifest_entrypoints(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "glob", stale_first)
     jupyterlab = build_jupyterlab(static_lab_dir, tmp_path)
 
+    async def configure(config):
+        config["customScript"] = "/custom/fetch.js"
+
+    async def inject(html, config):
+        assert config["appNamespace"] == "lab"
+        assert "/static/lab/main.current.js?v=current" in html
+        script = f'<script src="{config["customScript"]}"></script>'
+        return html.replace("<head>", f"<head>{script}", 1)
+
+    jupyterlab.page_config.register(configure)
+    jupyterlab.index_html.register(inject)
     index = await jupyterlab.get_index("default", False, False, False)
+
+    assert index.index('<script src="/custom/fetch.js">') < index.index("main.current.js")
 
     assert "/static/lab/main.current.js?v=current" in index
     assert "/static/lab/vendors-node_modules_whatwg-fetch_fetch_js.current.js" in index
