@@ -27,7 +27,7 @@ authors = [
 dependencies = [
   "anyio >=4.16.0,<5",
   "fastapi >=0.95.0,<1,!=0.137.0,!=0.137.1",
-  "fps >=0.6.9,<0.7.0",
+  "fps >=0.6.10,<0.7.0",
   "structlog",
   "packaging >=26.2,<27",
   "pydantic >=2,<3",
