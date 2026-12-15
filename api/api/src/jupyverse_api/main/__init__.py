@@ -50,6 +50,7 @@ class JupyverseModule(FastAPIModule):
                 "server",
                 host=self.jupyverse_config.host,
                 port=self.jupyverse_config.port,
+                bind=self.jupyverse_config.bind,
                 websocket_permessage_deflate=self.jupyverse_config.websocket_permessage_deflate,
             )
 
@@ -65,13 +66,24 @@ class JupyverseModule(FastAPIModule):
                 allow_headers=["*"],
             )
         self._query_params = QueryParams(d={})
-        self._host = self.jupyverse_config.host
-        if not self._host.startswith("http"):
-            self._host = f"http://{self._host}"
-        self._port = self.jupyverse_config.port
-        host_url = Host(url=f"{self._host}:{self._port}/")
+        if self.jupyverse_config.start_server:
+            from fps.web.server import ServerModule
+
+            server = self.modules["server"]
+            assert isinstance(server, ServerModule)
+            self._urls = []
+            self._sockets = []
+            for address in server.bind:
+                if address.startswith(("unix:", "fd://")):
+                    self._sockets.append(address)
+                else:
+                    self._urls.append(
+                        address if address.startswith("http") else f"http://{address}"
+                    )
+
+            self.put(Host(url=f"{self._urls[0]}/" if self._urls else self._sockets[0]))
+
         self.put(self._query_params)
-        self.put(host_url)
         self.put(self.lifespan)
 
     async def start(self) -> None:
@@ -86,10 +98,12 @@ class JupyverseModule(FastAPIModule):
                 qp.update(**self.jupyverse_config.query_params)
             query_params_str = "?" + "&".join([f"{k}={v}" for k, v in qp.items()]) if qp else ""
             if self.jupyverse_config.start_server:
-                url = f"{self._host}:{self._port}{query_params_str}"
-                logger.info("Server running", url=url)
-                if self.jupyverse_config.open_browser:
-                    webbrowser.open_new_tab(url)
+                for address in self._sockets:
+                    logger.info("Server running", bind=address, query=query_params_str)
+                for url in self._urls:
+                    logger.info("Server running", url=f"{url}{query_params_str}")
+                if self.jupyverse_config.open_browser and self._urls:
+                    webbrowser.open_new_tab(f"{self._urls[0]}{query_params_str}")
 
     async def stop(self) -> None:
         self.lifespan.shutdown_request.set()
@@ -110,8 +124,9 @@ class Lifespan:
 
 class JupyverseConfig(Config):
     start_server: bool = True
-    host: str = "127.0.0.1"
-    port: int = 8000
+    host: str | None = None
+    port: int | None = None
+    bind: Json[list[str]] | list[str] | None = None
     websocket_permessage_deflate: bool = False
     allow_origins: Json[list[str]] = []
     open_browser: bool = False
