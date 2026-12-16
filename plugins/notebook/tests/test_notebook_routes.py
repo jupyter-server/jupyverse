@@ -36,3 +36,23 @@ async def test_get_index_uses_template_entrypoint(tmp_path):
 
     assert "/jupyter/user/alice/static/notebook/main.current.js?v=current" in index
     assert "main.stale.js" not in index
+
+
+async def test_get_index_isolates_extension_config(tmp_path, monkeypatch):
+    monkeypatch.setattr("fps_notebook.routes._get_main_id", lambda *_: "test")
+    notebook = object.__new__(_Notebook)
+    notebook.page_config = PageConfig()
+    federated = [{"name": "original"}]
+    disabled = []
+
+    async def customize(config):
+        config["disabledExtensions"].append("disabled")
+        config["federated_extensions"][0]["name"] = "custom"
+
+    notebook.page_config.register(customize)
+    await notebook.get_index(
+        SimpleNamespace(prefix_dir=tmp_path), tmp_path, federated, disabled, "Tree", "tree", False
+    )
+
+    assert disabled == []
+    assert federated == [{"name": "original"}]

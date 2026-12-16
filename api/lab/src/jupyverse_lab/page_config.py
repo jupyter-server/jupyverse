@@ -6,20 +6,21 @@ from fps import Module
 
 class PageConfig:
     def __init__(self) -> None:
-        self._config: dict[str, Any] = {}
         self._hooks: list[Callable[[dict[str, Any]], Awaitable[None]]] = []
 
     def register(self, hook: Callable[[dict[str, Any]], Awaitable[None]]):
         self._hooks.append(hook)
 
-    def set(self, **kwargs: Any) -> None:
-        self._config = kwargs
+    async def get(self, **config: Any) -> dict[str, Any]:
+        """Run registered hooks in order and return the resulting page configuration.
 
-    async def get(self) -> dict[str, Any]:
+        Hooks may mutate nested values in place. Callers must copy any mutable
+        values shared across requests, including nested mutable objects.
+        """
         for hook in self._hooks:
-            await hook(self._config)
+            await hook(config)
 
-        return self._config
+        return config
 
 
 class PageConfigModule(Module):

@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from anyio import Event, create_task_group
 from fps import Context, Module, get, get_root_module, put
 from jupyverse_lab import PageConfig
 
@@ -16,9 +17,37 @@ async def test_page_config_basic():
         config["foo"] += " baz"
 
     page_config.register(hook)
-    page_config.set(foo="bar")
-    config = await page_config.get()
+    config = await page_config.get(foo="bar")
     assert config == {"foo": "bar baz"}
+
+
+async def test_overlapping_page_configs():
+    page_config = PageConfig()
+    started = Event()
+    resume = Event()
+    results = {}
+
+    async def pause_first(config):
+        if config["treePath"] == "a.ipynb":
+            started.set()
+            await resume.wait()
+
+    async def record_path(config):
+        config["paths"].append(config["treePath"])
+
+    async def render(path):
+        results[path] = await page_config.get(treePath=path, paths=[])
+
+    page_config.register(pause_first)
+    page_config.register(record_path)
+    async with create_task_group() as group:
+        group.start_soon(render, "a.ipynb")
+        await started.wait()
+        await render("b.ipynb")
+        resume.set()
+
+    for path in ("a.ipynb", "b.ipynb"):
+        assert results[path] == {"treePath": path, "paths": [path]}
 
 
 async def test_context_in_hook():
