@@ -7,7 +7,7 @@ from fastapi.staticfiles import StaticFiles
 from jupyverse_api import App
 from jupyverse_auth import Auth, User
 from jupyverse_frontend import FrontendConfig
-from jupyverse_lab import Lab, PageConfig, parse_static_scripts
+from jupyverse_lab import IndexHTML, Lab, PageConfig, parse_static_scripts
 from jupyverse_notebook import Notebook
 
 CWD = Path.cwd()
@@ -39,11 +39,13 @@ class _Notebook(Notebook):
         frontend_config: FrontendConfig,
         lab: Lab,
         page_config: PageConfig,
+        index_html: IndexHTML,
     ) -> None:
         super().__init__(app, auth)
         self.frontend_config = frontend_config
         self.lab = lab
         self.page_config = page_config
+        self.index_html = index_html
         lab.redirect_after_root = "tree"
 
         extensions_dir = lab.prefix_dir / "share" / "jupyter" / "labextensions"
@@ -201,7 +203,7 @@ class _Notebook(Notebook):
             .replace("BASE_URL", base_url)
             .replace("FULL_STATIC_URL", _page_config["fullStaticUrl"])
         )
-        return index
+        return await self.index_html.get(index, _page_config)
 
 
 INDEX_HTML = """\

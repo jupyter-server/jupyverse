@@ -4,7 +4,7 @@ from jupyverse_api import App
 from jupyverse_auth import Auth
 from jupyverse_frontend import FrontendConfig
 from jupyverse_jupyterlab import JupyterLabConfig
-from jupyverse_lab import Lab, PageConfig
+from jupyverse_lab import IndexHTML, Lab, PageConfig
 from jupyverse_notebook import Notebook
 
 from .routes import _Notebook
@@ -20,6 +20,7 @@ class NotebookModule(Module):
         frontend_config = await self.get(FrontendConfig)
         lab = await self.get(Lab)  # type: ignore[type-abstract]
         page_config = await self.get(PageConfig)
+        index_html = await self.get(IndexHTML)
 
-        notebook = _Notebook(app, auth, frontend_config, lab, page_config)
+        notebook = _Notebook(app, auth, frontend_config, lab, page_config, index_html)
         self.put(notebook, Notebook)

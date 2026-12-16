@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 from fps_notebook.routes import _Notebook
-from jupyverse_lab import PageConfig
+from jupyverse_lab import IndexHTML, PageConfig
 
 pytestmark = pytest.mark.anyio
 
@@ -22,7 +22,14 @@ async def test_get_index_uses_template_entrypoint(tmp_path):
     )
     notebook = object.__new__(_Notebook)
     notebook.page_config = PageConfig()
+    notebook.index_html = IndexHTML()
 
+    async def customize(html, config):
+        assert config["appNamespace"] == "notebook"
+        assert "/jupyter/user/alice/static/notebook/main.current.js?v=current" in html
+        return html.replace("main.current.js?v=current", "main.custom.js?v=custom")
+
+    notebook.index_html.register(customize)
     index = await notebook.get_index(
         SimpleNamespace(prefix_dir=tmp_path),
         notebook_dir,
@@ -34,7 +41,7 @@ async def test_get_index_uses_template_entrypoint(tmp_path):
         "/jupyter/user/alice/",
     )
 
-    assert "/jupyter/user/alice/static/notebook/main.current.js?v=current" in index
+    assert "/jupyter/user/alice/static/notebook/main.custom.js?v=custom" in index
     assert "main.stale.js" not in index
 
 
