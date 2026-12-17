@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "jupyverse-auth"
-version = "0.2.2"
+version = "0.2.3"
 description = "The API for Jupyverse's authentication"
 keywords = ["jupyter", "server", "fastapi", "plugins"]
 requires-python = ">=3.11"
@@ -21,7 +21,7 @@ classifiers = [
   "Programming Language :: Python :: Implementation :: PyPy",
 ]
 dependencies = [
-  "jupyverse-api >=0.15.0,<0.16.0",
+  "jupyverse-api >=0.15.0,<0.17.0",
   "pydantic",
 ]
 license = "BSD-3-Clause"

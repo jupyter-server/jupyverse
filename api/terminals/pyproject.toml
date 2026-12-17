@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "jupyverse-terminals"
-version = "0.2.0"
+version = "0.2.1"
 description = "The API for Jupyverse's terminals"
 keywords = ["jupyter", "server", "fastapi", "plugins"]
 requires-python = ">=3.11"
@@ -24,7 +24,7 @@ dependencies = [
   "anyio",
   "fastapi",
   "pydantic",
-  "jupyverse-api >=0.15.0,<0.16.0",
+  "jupyverse-api >=0.15.0,<0.17.0",
   "jupyverse-auth >=0.2.0,<0.3.0",
 ]
 license = "BSD-3-Clause"

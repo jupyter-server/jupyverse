@@ -1,5 +1,48 @@
 # Version history
 
+## 0.15.0
+
+- Repeat `--bind` to listen on multiple TCP addresses, Unix-domain sockets, or inherited file descriptors (`fd://FD`). Use `--bind` separately from `--host` and `--port`. The default remains `127.0.0.1:8000`. `--open-browser` uses the first explicit TCP address.
+- FPS now supplies the default host and port. Plugins should treat unset `JupyverseConfig.host` and `port` as `None` and only request `Host` when the built-in server is enabled.
+- Fix overlapping JupyterLab and Notebook requests opening the wrong path or mode when page configuration hooks suspend.
+- Replace `page_config.set(**config)` followed by `await page_config.get()` with `await page_config.get(**config)`. Copy shared mutable values, including nested objects, before passing them to hooks.
+- Register async `IndexHTML` hooks to customize rendered JupyterLab and Notebook HTML after page configuration hooks run. The `page_config` module provides both resources.
+
+This `jupyverse` release also releases:
+- `jupyverse-api` v0.16.0
+- `jupyverse-auth` v0.2.3
+- `jupyverse-contents` v0.1.6
+- `jupyverse-file-id` v0.1.3
+- `jupyverse-frontend` v0.1.3
+- `jupyverse-jupyterlab` v0.1.3
+- `jupyverse-kernels` v0.1.3
+- `jupyverse-lab` v0.4.0
+- `jupyverse-login` v0.1.3
+- `jupyverse-nbconvert` v0.1.3
+- `jupyverse-notebook` v0.1.4
+- `jupyverse-resource-usage` v0.1.4
+- `jupyverse-terminals` v0.2.1
+- `jupyverse-yjs` v0.1.4
+- `fps-auth` v0.10.4
+- `fps-auth-fief` v0.10.3
+- `fps-auth-jupyterhub` v0.10.4
+- `fps-contents` v0.11.7
+- `fps-file-id` v0.4.5
+- `fps-file-watcher-poll` v0.2.3
+- `fps-jupyter-server` v0.2.3
+- `fps-jupyterlab` v0.12.0
+- `fps-kernels` v0.11.7
+- `fps-lab` v0.11.8
+- `fps-login` v0.10.3
+- `fps-nbconvert` v0.10.4
+- `fps-notebook` v0.11.0
+- `fps-resource-usage` v0.10.4
+- `fps-terminals` v0.11.3
+- `fps-webdav` v0.10.3
+- `fps-yjs` v0.14.5
+- `fps-yrooms` v0.2.6
+- `fps-ystore-sqlite` v0.2.4
+
 ## 0.14.21
 
 - Drop Python 3.11 and add Python 3.15.
