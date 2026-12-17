@@ -7,7 +7,15 @@ from jupyverse_lab import IndexHTML, PageConfig
 pytestmark = pytest.mark.anyio
 
 
-async def test_get_index_uses_template_entrypoint(tmp_path):
+@pytest.fixture
+def notebook():
+    notebook = object.__new__(_Notebook)
+    notebook.page_config = PageConfig()
+    notebook.index_html = IndexHTML()
+    return notebook
+
+
+async def test_get_index_uses_template_entrypoint(tmp_path, notebook):
     notebook_dir = tmp_path / "notebook"
     static_dir = notebook_dir / "static"
     templates_dir = notebook_dir / "templates"
@@ -20,9 +28,6 @@ async def test_get_index_uses_template_entrypoint(tmp_path):
         'main.current.js?v=current"></script>',
         encoding="utf-8",
     )
-    notebook = object.__new__(_Notebook)
-    notebook.page_config = PageConfig()
-    notebook.index_html = IndexHTML()
 
     async def customize(html, config):
         assert config["appNamespace"] == "notebook"
@@ -45,10 +50,8 @@ async def test_get_index_uses_template_entrypoint(tmp_path):
     assert "main.stale.js" not in index
 
 
-async def test_get_index_isolates_extension_config(tmp_path, monkeypatch):
+async def test_get_index_isolates_extension_config(tmp_path, monkeypatch, notebook):
     monkeypatch.setattr("fps_notebook.routes._get_main_id", lambda *_: "test")
-    notebook = object.__new__(_Notebook)
-    notebook.page_config = PageConfig()
     federated = [{"name": "original"}]
     disabled = []
 
