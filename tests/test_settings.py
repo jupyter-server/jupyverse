@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 from fps import get_root_module, merge_config
-from httpx2 import AsyncClient
+from httpx2 import ASGITransport, AsyncClient
 
 test_theme = {"raw": '{// jupyverse test\n"theme": "JupyterLab Dark"}'}
 
@@ -213,3 +213,75 @@ async def test_settings(auth_mode, free_tcp_port):
             content=json.dumps(theme),
         )
         assert response.status_code == 204
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("as_json", [True, False])
+async def test_extra_labextensions_path(tmp_path, as_json):
+    first = tmp_path / "first [shared]"
+    second = tmp_path / "second"
+
+    def install(root, name, version):
+        directory = root / name
+        (directory / "static").mkdir(parents=True)
+        (directory / "static" / "remoteEntry.js").write_text(version, encoding="utf-8")
+        package = {
+            "name": name,
+            "version": version,
+            "jupyterlab": {
+                "_build": {"load": "static/remoteEntry.js"},
+                "disabledExtensions": [f"{name}-{version}"],
+            },
+        }
+        (directory / "package.json").write_text(json.dumps(package), encoding="utf-8")
+        schemas = directory / "schemas" / name
+        schemas.mkdir(parents=True)
+        (schemas / "package.json.orig").write_text(json.dumps(package), encoding="utf-8")
+        (schemas / "plugin.json").write_text("{}", encoding="utf-8")
+
+    install(first, "@org/example", "1.0.0")
+    install(second, "@org/example", "2.0.0")
+    install(second, "another", "3.0.0")
+    # A linked package can be installed under a different directory name.
+    (first / "@org" / "example").rename(first / "linked-package")
+    paths = [str(tmp_path / "missing"), str(first), str(second)]
+    config = {
+        "jupyverse": {
+            "type": "jupyverse",
+            "config": {"start_server": False},
+            "modules": {
+                "app": {"type": "app"},
+                "auth": {"type": "noauth"},
+                "frontend": {"type": "frontend"},
+                "page_config": {"type": "page_config"},
+                "lab": {"type": "lab"},
+                "jupyterlab": {
+                    "type": "jupyterlab",
+                    "config": {"extra_labextensions_path": json.dumps(paths) if as_json else paths},
+                },
+            },
+        },
+    }
+    async with (
+        get_root_module(config) as module,
+        AsyncClient(transport=ASGITransport(app=module.app), base_url="http://testserver") as http,
+    ):
+        extensions = (await http.get("/lab/api/extensions")).json()
+        names = [ext["name"] for ext in extensions]
+        assert names.count("@org/example") == names.count("another") == 1
+
+        html = (await http.get("/lab")).text
+        start = '<script id="jupyter-config-data" type="application/json">'
+        page = json.loads(html.split(start, 1)[1].split("</script>", 1)[0])
+        assert page["federated_extensions"] == extensions
+        assert page["extraLabextensionsPath"] == paths
+        assert "@org/example-1.0.0" in page["disabledExtensions"]
+        assert "@org/example-2.0.0" not in page["disabledExtensions"]
+
+        settings = (await http.get("/lab/api/settings")).json()["settings"]
+        for name, version in (("@org/example", "1.0.0"), ("another", "3.0.0")):
+            static = await http.get(f"/lab/extensions/{name}/static/remoteEntry.js")
+            assert static.text == version
+            setting = (await http.get(f"/lab/api/settings/{name}:plugin")).json()
+            assert setting["version"] == version
+            assert [s["version"] for s in settings if s["id"] == f"{name}:plugin"] == [version]

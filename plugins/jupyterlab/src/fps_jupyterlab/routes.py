@@ -75,10 +75,8 @@ class _JupyterLab(JupyterLab):
         self.index_html = index_html
         lab.redirect_after_root = "lab"
 
-        extensions_dir = lab.prefix_dir / "share" / "jupyter" / "labextensions"
-        self.federated_extensions, self.disabled_extensions = lab.get_federated_extensions(
-            extensions_dir
-        )
+        self.federated_extensions = lab.federated_extensions
+        self.disabled_extensions = lab.disabled_extensions
         if jupyterlab_config.dev_mode:
             import jupyterlab as jupyterlab_module  # type: ignore
 

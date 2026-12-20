@@ -6,6 +6,7 @@ from fastapi.responses import HTMLResponse
 from fps import Context, put
 from jupyverse_api import App, Config, Router
 from jupyverse_auth import Auth, User
+from pydantic import Json
 
 __version__ = version(__package__)
 
@@ -126,4 +127,5 @@ class JupyterLab(Router, ABC):
 
 class JupyterLabConfig(Config):
     dev_mode: bool = False
+    extra_labextensions_path: Json[list[str]] | list[str] = []
     server_side_execution: bool = False
