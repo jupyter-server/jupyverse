@@ -1,8 +1,8 @@
-import glob
 import json
 from collections.abc import Callable
 from http import HTTPStatus
 from importlib.metadata import entry_points
+from itertools import chain
 from pathlib import Path
 
 import anyio
@@ -128,38 +128,21 @@ class _Lab(Lab):
             overrides = json.loads(await overrides_path.read_text(encoding="utf-8"))
         else:
             overrides = {}
-        if "/" in extension_name:
-            # scoped: e.g. @jupyterlab/notebook-extension
-            org, name = extension_name.split("/", 1)
-            if org in ["@jupyterlab", "@notebook"]:
-                schemas_parent = self.jlab_dir
-                package = json.loads(
-                    await (anyio.Path(self.jlab_dir) / "static" / "package.json").read_text(
-                        encoding="utf-8"
-                    )
-                )
-            else:
-                schemas_parent = self.extensions_dir / org / name
-                package = json.loads(
-                    await (anyio.Path(schemas_parent) / "package.json").read_text(encoding="utf-8")
-                )
-            schema_path = (
-                anyio.Path(schemas_parent) / "schemas" / org / name / f"{setting_name}.json"
-            )
-            if not await schema_path.exists():
-                raise HTTPException(status_code=404, detail=f"Schema not found: {schema_path}")
-            schema = json.loads(await schema_path.read_text(encoding="utf-8"))
-            key = f"{name}:{setting_name}"
+        directory = self.extension_dirs.get(extension_name)
+        if directory is not None:
+            parent = anyio.Path(directory)
+            manifest = parent / "package.json"
+        elif extension_name.startswith(("@jupyterlab/", "@notebook/")):
+            parent = anyio.Path(self.jlab_dir)
+            manifest = parent / "static" / "package.json"
         else:
-            # flat: e.g. nbdime-jupyterlab
-            ext_dir = anyio.Path(self.extensions_dir) / extension_name
-            package = json.loads(await (ext_dir / "package.json").read_text(encoding="utf-8"))
-            schema = json.loads(
-                await (ext_dir / "schemas" / extension_name / f"{setting_name}.json").read_text(
-                    encoding="utf-8"
-                )
-            )
-            key = f"{extension_name}:{setting_name}"
+            raise HTTPException(status_code=404, detail=f"Extension not found: {extension_name}")
+        schema_path = parent / "schemas" / extension_name / f"{setting_name}.json"
+        if not await schema_path.exists():
+            raise HTTPException(status_code=404, detail=f"Schema not found: {schema_path}")
+        package = json.loads(await manifest.read_text(encoding="utf-8"))
+        schema = json.loads(await schema_path.read_text(encoding="utf-8"))
+        key = f"{extension_name.rsplit('/', 1)[-1]}:{setting_name}"
         id_ = f"{extension_name}:{setting_name}"
         setting = {
             "id": id_,
@@ -213,23 +196,16 @@ class _Lab(Lab):
             user_settings = {}
         settings = []
         schemas = [self.jlab_dir / "schemas"]
-        if self.labextensions_dir.is_dir():
-            for d1 in self.labextensions_dir.iterdir():
-                if (d1 / "schemas").exists():
-                    schemas.append(d1 / "schemas")
-                for d2 in d1.iterdir():
-                    if (d2 / "schemas").exists():
-                        schemas.append(d2 / "schemas")
-        for s in schemas:
-            for d1 in s.iterdir():
-                for d2 in d1.iterdir():
-                    if not d2.is_dir():
-                        continue
-                    package = json.loads((d2 / "package.json.orig").read_text(encoding="utf-8"))
-                    for path in [p for p in d2.iterdir() if p.suffix == ".json"]:
+        schemas.extend(directory / "schemas" for directory in self.extension_dirs.values())
+        for schema_root in schemas:
+            for pattern in ("*/package.json.orig", "*/*/package.json.orig"):
+                for manifest in schema_root.glob(pattern):
+                    package_dir = manifest.parent
+                    package = json.loads(manifest.read_text(encoding="utf-8"))
+                    for path in package_dir.glob("*.json"):
                         schema = json.loads(path.read_text(encoding="utf-8"))
                         key = f"{path.parent.name}:{path.stem}"
-                        id_ = f"{d1.name}/{key}"
+                        id_ = f"{package_dir.relative_to(schema_root).as_posix()}:{path.stem}"
                         setting = {
                             "id": id_,
                             "schema": schema,
@@ -254,17 +230,27 @@ class _Lab(Lab):
         federated_extensions = []
         disabled_extensions = []
 
-        pattern = str(extensions_dir / "**" / "package.json")
-        for path in glob.glob(pattern, recursive=True):
-            package = json.loads(Path(path).read_text(encoding="utf-8"))
-            if "jupyterlab" not in package:
-                continue
-            extension = package["jupyterlab"]["_build"]
-            extension["name"] = package["name"]
-            extension["description"] = package.get("description", "")
-            federated_extensions.append(extension)
+        roots = [extensions_dir]
+        if extensions_dir == self.extensions_dir:
+            roots = [Path(path) for path in self.extra_labextensions_path] + roots
+        directories = {}
+        for root in roots:
+            for manifest in chain(root.glob("[!@]*/package.json"), root.glob("@*/*/package.json")):
+                package = json.loads(manifest.read_text(encoding="utf-8"))
+                # The first installation wins for metadata, assets and settings.
+                name = package.get("name")
+                if not name or name in directories:
+                    continue
+                directories[name] = manifest.parent
+                jupyterlab = package.get("jupyterlab")
+                if not isinstance(jupyterlab, dict) or "_build" not in jupyterlab:
+                    continue
+                extension = jupyterlab["_build"]
+                extension["name"] = name
+                extension["description"] = package.get("description", "")
+                federated_extensions.append(extension)
+                disabled_extensions.extend(jupyterlab.get("disabledExtensions", []))
 
-            for ext in package["jupyterlab"].get("disabledExtensions", []):
-                disabled_extensions.append(ext)
-
+        if extensions_dir == self.extensions_dir:
+            self.extension_dirs = directories
         return federated_extensions, disabled_extensions

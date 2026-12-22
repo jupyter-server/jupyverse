@@ -33,7 +33,11 @@ class Lab(Router, ABC):
         self.prefix_dir = Path(sys.prefix)
         page_config.register(self.get_page_config)
         self.extensions_dir = self.prefix_dir / "share" / "jupyter" / "labextensions"
-        self.federated_extensions, disabled_extensions = self.get_federated_extensions(
+        self.extra_labextensions_path = (
+            jupyterlab_config.extra_labextensions_path if jupyterlab_config else []
+        )
+        self.extension_dirs: dict[str, Path] = {}
+        self.federated_extensions, self.disabled_extensions = self.get_federated_extensions(
             self.extensions_dir
         )
 
@@ -44,12 +48,14 @@ class Lab(Router, ABC):
             self.jlab_dir = Path(jupyterlab_module.__file__).parents[1] / "dev_mode"
         else:
             self.jlab_dir = self.prefix_dir / "share" / "jupyter" / "lab"
-        self.labextensions_dir = self.prefix_dir / "share" / "jupyter" / "labextensions"
+        self.labextensions_dir = self.extensions_dir
         for ext in self.federated_extensions:
             name = ext["name"]
             self.mount(
                 f"/lab/extensions/{name}/static",
-                StaticFiles(directory=self.extensions_dir / name / "static"),
+                StaticFiles(
+                    directory=self.extension_dirs.get(name, self.extensions_dir / name) / "static"
+                ),
                 name=name,
             )
 
@@ -143,6 +149,8 @@ class Lab(Router, ABC):
         self.include_router(router)
 
     async def get_page_config(self, config: dict[str, Any]) -> None:
+        if self.extra_labextensions_path:
+            config["extraLabextensionsPath"] = self.extra_labextensions_path.copy()
         page_config_path = anyio.Path(
             self.prefix_dir / "etc" / "jupyter" / "labconfig" / "page_config.json"
         )
