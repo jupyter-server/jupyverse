@@ -31,7 +31,7 @@ class _Contents(Contents):
         user: User,
     ):
         src_path = Path(path)
-        dst_path = Path(".ipynb_checkpoints") / f"{src_path.stem}-checkpoint{src_path.suffix}"
+        dst_path = _checkpoint_path(src_path)
         try:
             await dst_path.parent.mkdir(exist_ok=True)
             await to_thread.run_sync(shutil.copyfile, src_path, dst_path)
@@ -55,11 +55,10 @@ class _Contents(Contents):
                 json.dumps({"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}),
                 encoding="utf-8",
             )
-            src_path = available_path
-            dst_path = Path(".ipynb_checkpoints") / f"{src_path.stem}-checkpoint{src_path.suffix}"
+            dst_path = _checkpoint_path(available_path)
             try:
                 await dst_path.parent.mkdir(exist_ok=True)
-                await to_thread.run_sync(shutil.copyfile, src_path, dst_path)
+                await to_thread.run_sync(shutil.copyfile, available_path, dst_path)
             except Exception:
                 # FIXME: return error code?
                 pass
@@ -88,8 +87,7 @@ class _Contents(Contents):
         path,
         user: User,
     ):
-        src_path = Path(path)
-        dst_path = Path(".ipynb_checkpoints") / f"{src_path.stem}-checkpoint{src_path.suffix}"
+        dst_path = _checkpoint_path(Path(path))
         if not await dst_path.exists():
             return []
         mtime = await get_file_modification_time(dst_path)
@@ -291,6 +289,10 @@ async def get_available_path(path: Path, sep: str = "") -> Path:
         available_path = directory / (name.stem + i_str + name.suffix)
         if not await available_path.exists():
             return available_path
+
+
+def _checkpoint_path(path: Path) -> Path:
+    return path.parent / ".ipynb_checkpoints" / f"{path.stem}-checkpoint{path.suffix}"
 
 
 async def get_file_modification_time(path: Path):
