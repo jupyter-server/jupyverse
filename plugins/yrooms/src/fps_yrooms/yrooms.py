@@ -42,16 +42,13 @@ class YRoom(_YRoom):
         self._file_id = file_id
         self._ystore_factory = ystore_factory
         self._config = config
-        self._close_room_cancel_scope: CancelScope | None = None
         self._write_to_file_cancel_scope: CancelScope | None = None
         self._id_of_file: str | None = None
         self._can_write = permissions is None or "write" in permissions.get("yjs", [])
 
     async def serve(self, client: AsyncChannel) -> None:
-        # cancel the closing of the room if it was scheduled:
-        if self._close_room_cancel_scope is not None:
-            self._close_room_cancel_scope.cancel()
-            self._close_room_cancel_scope = None
+        # File lookup can yield before the client is added to the room.
+        self._cancel_pending_close()
         kwargs = {"id": self.id}
         if self._id_of_file is not None:
             file_path = await self._get_file_path(self._id_of_file)
@@ -212,15 +209,14 @@ class YRoom(_YRoom):
                     await client.send(message)
 
     async def close(self) -> None:
-        with CancelScope() as self._close_room_cancel_scope:
-            kwargs = {"id": self.id}
-            if self._id_of_file is not None:
-                file_path = await self._get_file_path(self._id_of_file)
-                assert file_path is not None
-                kwargs["file_path"] = file_path
-                await sleep(self._config.document_cleanup_delay)
-            await super().close()
-            logger.info("Closed collaboration room", **kwargs)
+        kwargs = {"id": self.id}
+        if self._id_of_file is not None:
+            file_path = await self._get_file_path(self._id_of_file)
+            assert file_path is not None
+            kwargs["file_path"] = file_path
+            await sleep(self._config.document_cleanup_delay)
+        await super().close()
+        logger.info("Closed collaboration room", **kwargs)
 
 
 def to_datetime(iso_date: str) -> datetime:
