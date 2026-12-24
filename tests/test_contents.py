@@ -261,3 +261,41 @@ async def test_get_content_implementation_without_format(tmp_path, free_tcp_port
         )
         assert response.status_code == 200
         assert response.json()["content"] == "a,b\n"
+
+
+@pytest.mark.anyio
+async def test_checkpoints_with_same_filename(tmp_path, free_tcp_port, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    Path("project").mkdir()
+    Path("data.csv").write_bytes(b"original")
+    Path("project/data.csv").write_bytes(b"nested")
+    url = f"http://127.0.0.1:{free_tcp_port}/api/contents"
+    root_module = get_root_module(_config(free_tcp_port))
+    root_module._global_start_timeout = 10
+    async with root_module, AsyncClient() as http:
+        root = await http.post(f"{url}/data.csv/checkpoints")
+        assert root.status_code == 201
+        nested_url = f"{url}/project/data.csv/checkpoints"
+        assert (await http.get(nested_url)).json() == []
+
+        nested = await http.post(nested_url)
+        assert nested.status_code == 201
+        assert (await http.get(nested_url)).json() == [nested.json()]
+        assert (await http.get(f"{url}/data.csv/checkpoints")).json() == [root.json()]
+        assert Path(".ipynb_checkpoints/data-checkpoint.csv").read_bytes() == b"original"
+        assert Path("project/.ipynb_checkpoints/data-checkpoint.csv").read_bytes() == b"nested"
+
+
+@pytest.mark.anyio
+async def test_new_notebook_checkpoint(tmp_path, free_tcp_port, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    Path("project").mkdir()
+    url = f"http://127.0.0.1:{free_tcp_port}/api/contents/project"
+    root_module = get_root_module(_config(free_tcp_port))
+    root_module._global_start_timeout = 10
+    async with root_module, AsyncClient() as http:
+        response = await http.post(url, json={"type": "notebook", "path": "project"})
+        assert response.status_code == 201
+        checkpoint = Path("project/.ipynb_checkpoints/Untitled-checkpoint.ipynb")
+        assert checkpoint.read_bytes() == Path("project/Untitled.ipynb").read_bytes()
+        assert len((await http.get(f"{url}/Untitled.ipynb/checkpoints")).json()) == 1
