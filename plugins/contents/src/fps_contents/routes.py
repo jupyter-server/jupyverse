@@ -1,11 +1,12 @@
 import base64
+import binascii
 import json
 import mimetypes
 import os
 import shutil
 from datetime import UTC, datetime
 from http import HTTPStatus
-from typing import cast
+from typing import Literal, cast
 
 import structlog
 from anyio import CancelScope, Path, to_thread
@@ -22,6 +23,10 @@ from jupyverse_contents.models import (
 from starlette.requests import Request
 
 logger = structlog.get_logger()
+
+
+class _SaveContent(SaveContent):
+    chunk: int | None = None
 
 
 class _Contents(Contents):
@@ -112,9 +117,14 @@ class _Contents(Contents):
         response: Response,
         user: User,
     ):
-        content = SaveContent(**(await request.json()))
+        try:
+            content = _SaveContent(**(await request.json()))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid save request") from exc
         try:
             await self.write_content(content)
+        except HTTPException:
+            raise
         except Exception:
             raise HTTPException(status_code=404, detail=f"Error saving {content.path}")
         return await self.read_content(content.path, False)
@@ -244,12 +254,17 @@ class _Contents(Contents):
         # writing can never be cancelled, otherwise it would corrupt the file
         with CancelScope(shield=True):
             if not isinstance(content, SaveContent):
-                content = SaveContent(**content)
+                content = _SaveContent(**content)
             async with self.file_lock(content.path):
+                chunk = content.chunk if isinstance(content, _SaveContent) else None
+                if chunk is not None and (
+                    content.type != "file"
+                    or content.format != "base64"
+                    or (chunk < 1 and chunk != -1)
+                ):
+                    raise HTTPException(status_code=400, detail="Invalid file chunk")
                 if content.format == "base64":
-                    content.content = cast(str, content.content)
-                    content_bytes = content.content.encode("ascii")
-                    await Path(content.path).write_bytes(content_bytes)
+                    await _write_base64(content.path, content.content, chunk)
                 else:
                     if content.format == "json":
                         dict_content = cast(dict, content.content)
@@ -273,6 +288,22 @@ class _Contents(Contents):
                     else:
                         content.content = cast(str, content.content)
                         await Path(content.path).write_text(content.content, encoding="utf-8")
+
+
+async def _write_base64(path: str, content: str | dict | None, chunk: int | None) -> None:
+    if not isinstance(content, str):
+        raise HTTPException(status_code=400, detail="Expected Base64 text")
+    try:
+        # Accept line-wrapped output from jupyter_server, but reject invalid
+        # data before opening the destination for writing.
+        encoded = content.encode("ascii").translate(None, b" \t\r\n")
+        data = base64.b64decode(encoded, validate=True)
+    except (UnicodeEncodeError, binascii.Error) as exc:
+        raise HTTPException(status_code=400, detail="Invalid Base64 data") from exc
+    # JupyterLab sends 1 for the first chunk and -1 for the last.
+    mode: Literal["wb", "ab"] = "wb" if chunk is None or chunk == 1 else "ab"
+    async with await Path(path).open(mode) as f:
+        await f.write(data)
 
 
 async def get_available_path(path: Path, sep: str = "") -> Path:
