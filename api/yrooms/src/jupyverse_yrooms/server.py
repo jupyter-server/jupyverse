@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Self
 
 from anyio import (
     AsyncContextManagerMixin,
+    CancelScope,
     Event,
     create_task_group,
 )
@@ -39,6 +40,7 @@ class YRoom(ABC, AsyncContextManagerMixin):
         self._doc: Doc = Doc() if doc is None else doc
         self._clients: set[AsyncChannel] = set()
         self._close_event = Event()
+        self._pending_close: CancelScope | None = None
 
     @property
     def clients(self) -> set[AsyncChannel]:
@@ -121,6 +123,7 @@ class YRoom(ABC, AsyncContextManagerMixin):
         Args:
             client: The client making the connection.
         """
+        self._cancel_pending_close()
         self._clients.add(client)
         try:
             async with self._doc.new_transaction():
@@ -134,9 +137,24 @@ class YRoom(ABC, AsyncContextManagerMixin):
             await self._remove_client(client)
 
     async def _remove_client(self, client: AsyncChannel) -> None:
-        self._clients.discard(client)
+        if client not in self._clients:
+            return
+        self._clients.remove(client)
         if not self._clients:
-            self.task_group.start_soon(self.close)
+            # Register cleanup before spawning it so an immediate reconnect can cancel it.
+            self._pending_close = CancelScope()
+            self.task_group.start_soon(self._close_if_idle, self._pending_close)
+
+    def _cancel_pending_close(self) -> None:
+        if self._pending_close is not None:
+            self._pending_close.cancel()
+            self._pending_close = None
+
+    async def _close_if_idle(self, scope: CancelScope) -> None:
+        if scope.cancel_called:
+            return
+        with scope:
+            await self.close()
 
     async def close(self) -> None:
         self._close_event.set()
