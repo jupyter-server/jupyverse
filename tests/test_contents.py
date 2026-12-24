@@ -197,6 +197,76 @@ def _config(port, contents_type="contents"):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_save_base64_file(tmp_path, free_tcp_port, monkeypatch, wrapped):
+    monkeypatch.chdir(tmp_path)
+    data = bytes(range(256))
+    # jupyter_server also returns Base64 split across lines.
+    encoded = base64.encodebytes(data) if wrapped else base64.b64encode(data)
+    model = {"type": "file", "path": "data.bin", "format": "base64", "content": encoded.decode()}
+    url = f"http://127.0.0.1:{free_tcp_port}/api/contents/data.bin"
+    root_module = get_root_module(_config(free_tcp_port))
+    root_module._global_start_timeout = 10
+    async with root_module, AsyncClient() as http:
+        response = await http.put(url, json=model)
+        assert response.status_code == 200
+        assert Path("data.bin").read_bytes() == data
+        assert response.json()["size"] == len(data)
+
+        response = await http.get(url, params={"format": "base64"})
+        assert base64.b64decode(response.json()["content"]) == data
+
+
+@pytest.mark.anyio
+async def test_save_base64_chunks(tmp_path, free_tcp_port, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = Path("upload.bin")
+    path.write_bytes(b"old content")
+    url = f"http://127.0.0.1:{free_tcp_port}/api/contents/upload.bin"
+    model = {"type": "file", "path": path.name, "format": "base64"}
+    root_module = get_root_module(_config(free_tcp_port))
+    root_module._global_start_timeout = 10
+    async with root_module, AsyncClient() as http:
+        expected = b""
+        for chunk, data in [(1, b"\xff"), (2, b"\x00\x01"), (-1, b"end")]:
+            encoded = base64.b64encode(data).decode()
+            response = await http.put(url, json={**model, "chunk": chunk, "content": encoded})
+            assert response.status_code == 200
+            expected += data
+            assert path.read_bytes() == expected
+            assert response.json()["size"] == len(expected)
+
+        for invalid_chunk in (0, -2, "invalid"):
+            response = await http.put(
+                url, json={**model, "chunk": invalid_chunk, "content": "YQ=="}
+            )
+            assert response.status_code == 400
+            assert path.read_bytes() == expected
+
+        # A subsequent ordinary save replaces the whole upload.
+        response = await http.put(url, json={**model, "content": ""})
+        assert response.status_code == 200
+        assert path.read_bytes() == b""
+
+
+@pytest.mark.anyio
+async def test_invalid_base64_preserves_file(tmp_path, free_tcp_port, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    Path("data.bin").write_bytes(b"original")
+    url = f"http://127.0.0.1:{free_tcp_port}/api/contents/data.bin"
+    root_module = get_root_module(_config(free_tcp_port))
+    root_module._global_start_timeout = 10
+    async with root_module, AsyncClient() as http:
+        for invalid in ("YQ", "YQ==!", "é", None):
+            response = await http.put(
+                url,
+                json={"type": "file", "path": "data.bin", "format": "base64", "content": invalid},
+            )
+            assert response.status_code == 400
+            assert Path("data.bin").read_bytes() == b"original"
+
+
+@pytest.mark.anyio
 async def test_get_content_rejects_unknown_format(tmp_path, free_tcp_port, monkeypatch):
     monkeypatch.chdir(tmp_path)
     Path("data.csv").write_bytes(b"a,b\n")
