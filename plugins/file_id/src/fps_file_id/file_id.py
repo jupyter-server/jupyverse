@@ -4,7 +4,7 @@ from typing import Self
 from uuid import uuid4
 
 import structlog
-from anyio import Event, Path, create_task_group
+from anyio import Event, Lock, Path, create_task_group
 from jupyverse_file_id import FileId
 from jupyverse_file_watcher import Change, FileWatcher
 from sqlite_anyio import connect
@@ -38,6 +38,7 @@ class _FileId(FileId):
         self.db_path = db_path
         self.watchers = {}
         self.stop_event = stop_event
+        self._lock = Lock()
 
     async def __aenter__(self) -> Self:
         self._exit_stack = None
@@ -65,6 +66,11 @@ class _FileId(FileId):
         self.task_group.cancel_scope.cancel()
 
     async def get_id(self, path: str) -> str | None:
+        if await get_mtime(path) is None:
+            return None
+        return await self._get_id(path)
+
+    async def _get_id(self, path: str) -> str | None:
         async with await self._db.cursor() as cursor:
             await cursor.execute("SELECT id FROM fileids WHERE path = ?", (path,))
             for (idx,) in await cursor.fetchall():
@@ -79,23 +85,28 @@ class _FileId(FileId):
             return None
 
     async def index(self, path: str) -> str | None:
-        apath = Path(path)
-        if not await apath.exists():
+        mtime = await get_mtime(path)
+        if mtime is None:
             return None
 
-        idx = uuid4().hex
-        mtime = (await apath.stat()).st_mtime
-        async with await self._db.cursor() as cursor:
-            await cursor.execute("INSERT INTO fileids VALUES (?, ?, ?)", (idx, path, mtime))
+        async with self._lock, await self._db.cursor() as cursor:
+            idx = await self._get_id(path)
+            if idx is None:
+                idx = uuid4().hex
+                await cursor.execute("INSERT INTO fileids VALUES (?, ?, ?)", (idx, path, mtime))
+            else:
+                # the file is back after it was deleted
+                await cursor.execute("UPDATE fileids SET mtime = ? WHERE path = ?", (mtime, path))
             await self._db.commit()
             return idx
 
     async def init_db(self):
         async with await self._db.cursor() as cursor:
             await cursor.execute("DROP TABLE IF EXISTS fileids")
+            # a path is not unique: a file can be renamed to the path of another one
             await cursor.execute(
                 "CREATE TABLE fileids "
-                "(id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, mtime REAL NOT NULL)"
+                "(id TEXT PRIMARY KEY, path TEXT NOT NULL, mtime REAL NOT NULL)"
             )
             await self._db.commit()
 
@@ -145,15 +156,16 @@ class _FileId(FileId):
                                 path=changed_path_str,
                             )
                             continue
-                        mtime = (await changed_path.stat()).st_mtime
+                        mtime = await get_mtime(changed_path_str)
+                        if mtime is None:
+                            # the file was deleted since
+                            continue
                         await cursor.execute(
                             "UPDATE fileids SET mtime = ? WHERE path = ?",
                             (mtime, changed_path_str),
                         )
 
-                for path in deleted_paths - added_paths:
-                    logger.debug("Unindexing file", path=path)
-                    await cursor.execute("DELETE FROM fileids WHERE path = ?", (path,))
+                # a deleted file keeps its ID, because it can come back
                 await self._db.commit()
 
                 for change in changes:
@@ -175,17 +187,17 @@ class _FileId(FileId):
         self.watchers[path].remove(watcher)
 
 
-async def get_mtime(path, db) -> float | None:
+async def get_mtime(path, db=None) -> float | None:
     if db:
         async with await db.cursor() as cursor:
             await cursor.execute("SELECT mtime FROM fileids WHERE path = ?", (path,))
             for (mtime,) in await cursor.fetchall():
                 return mtime
-            # deleted file is not in database, shouldn't happen
+            # deleted file is not in database
             return None
     try:
         mtime = (await Path(path).stat()).st_mtime
-    except FileNotFoundError:
+    except OSError:
         return None
     return mtime
 
