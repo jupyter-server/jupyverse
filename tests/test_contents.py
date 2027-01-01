@@ -297,3 +297,45 @@ async def test_download_file(contents_api):
 async def test_download_what_is_not_a_file(contents_api, path):
     Path("dir").mkdir()
     assert (await contents_api.get(f"/files/{path}")).status_code == 404
+
+
+@pytest.mark.anyio
+async def test_copy_file(contents_api):
+    Path("dir").mkdir()
+    Path("a.bin").write_bytes(b"\x00\xff")
+
+    async def copy(source, directory):
+        response = await contents_api.post(f"/api/contents/{directory}", json={"copy_from": source})
+        assert response.status_code == 201
+        path = response.json()["path"]
+        assert Path(path).read_bytes() == b"\x00\xff"
+        return path
+
+    # same names as in Jupyter Server
+    assert await copy("a.bin", "dir") == "dir/a.bin"
+    assert await copy("a.bin", "") == "a-Copy1.bin"
+    assert await copy("a.bin", "") == "a-Copy2.bin"
+    assert await copy("a-Copy1.bin", "") == "a-Copy3.bin"
+    assert await copy("/a.bin", "dir") == "dir/a-Copy1.bin"
+
+
+@pytest.mark.anyio
+async def test_copy_directory(contents_api):
+    Path("a/b").mkdir(parents=True)
+    Path("a/b/c.txt").write_bytes(b"c")
+    response = await contents_api.post("/api/contents/", json={"copy_from": "a"})
+    assert response.status_code == 201
+    assert response.json()["path"] == "a-Copy1"
+    assert response.json()["type"] == "directory"
+    assert Path("a-Copy1/b/c.txt").read_bytes() == b"c"
+
+
+@pytest.mark.anyio
+async def test_copy_errors(contents_api):
+    Path("a/b").mkdir(parents=True)
+    missing = await contents_api.post("/api/contents/", json={"copy_from": "missing"})
+    assert missing.status_code == 404
+    # would copy the copy, and so on
+    into_itself = await contents_api.post("/api/contents/a/b", json={"copy_from": "a"})
+    assert into_itself.status_code == 400
+    assert list(Path("a/b").iterdir()) == []

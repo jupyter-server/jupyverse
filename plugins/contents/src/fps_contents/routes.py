@@ -2,6 +2,7 @@ import base64
 import json
 import mimetypes
 import os
+import re
 import shutil
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -48,7 +49,11 @@ class _Contents(Contents):
         request: Request,
         user: User,
     ):
-        create_content = CreateContent(**(await request.json()))
+        body = await request.json()
+        if "copy_from" in body:
+            return await self._copy_content(body["copy_from"], path or "")
+
+        create_content = CreateContent(**body)
         content_path = Path(create_content.path)
         if create_content.type == "notebook":
             available_path = await get_available_path(content_path / "Untitled.ipynb")
@@ -76,6 +81,21 @@ class _Contents(Contents):
             await available_path.write_text("", encoding="utf-8")
 
         return await self.read_content(available_path, False)
+
+    async def _copy_content(self, from_path: str, to_directory: str) -> Content:
+        src_path = Path(from_path.lstrip("/"))
+        directory = Path(to_directory.lstrip("/"))
+        if not await src_path.exists():
+            raise HTTPException(status_code=404, detail=f"File not found: {from_path}")
+        is_dir = await src_path.is_dir()
+        if is_dir and (await directory.resolve()).is_relative_to(await src_path.resolve()):
+            raise HTTPException(status_code=400, detail=f"Cannot copy {from_path} into itself")
+
+        # the copy of a copy is not named "-Copy1-Copy1"
+        name = re.sub(r"-Copy\d*$", "", src_path.stem) + src_path.suffix
+        dst_path = await get_available_path(directory / name, sep="-Copy")
+        await to_thread.run_sync(shutil.copytree if is_dir else shutil.copyfile, src_path, dst_path)
+        return await self.read_content(dst_path, False)
 
     async def get_root_content(
         self,
