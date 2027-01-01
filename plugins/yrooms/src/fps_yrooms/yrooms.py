@@ -123,8 +123,20 @@ class YRoom(_YRoom):
     async def _write_to_ystore(self, *, task_status: TaskStatus[None]) -> None:
         async with self.doc.events() as events:
             task_status.started()
+            is_complete = True
             async for event in events:
-                await self._ystore.write(event.update)
+                try:
+                    if is_complete:
+                        await self._ystore.write(event.update)
+                    else:
+                        # the next updates are useless without the missing one
+                        await self._ystore.encode_state_as_update(self.doc)
+                    is_complete = True
+                except Exception as exception:
+                    is_complete = False
+                    logger.warning(
+                        "Could not write document to YStore", id=self.id, error=repr(exception)
+                    )
 
     async def _write_to_file(self, *, task_status: TaskStatus[None]) -> None:
         async with self.doc.events() as events:

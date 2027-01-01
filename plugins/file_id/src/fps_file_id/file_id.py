@@ -126,7 +126,12 @@ class _FileId(FileId):
                 (change, Path(path).relative_to(here).as_posix())
                 for change, path in absolute_changes
             }
-            renamed_paths = await self._follow_files({path for _, path in changes})
+            renamed_paths = set()
+            try:
+                renamed_paths = await self._follow_files({path for _, path in changes})
+            except Exception as exception:
+                # e.g. the disk is full
+                logger.warning("Could not update file IDs", error=repr(exception))
             self._notify(changes | {(Change.deleted, path) for path in renamed_paths})
 
     async def _follow_files(self, changed_paths: set[str]) -> set[str]:

@@ -2,6 +2,7 @@ import os
 from contextlib import asynccontextmanager
 from math import inf
 from pathlib import Path
+from sqlite3 import OperationalError
 from types import SimpleNamespace
 
 import pytest
@@ -173,3 +174,23 @@ async def test_big_inode(file_watcher, monkeypatch):
             patch.setattr("os.stat", lambda *args, **kwargs: state)
             idx = await file_id.index("a.txt")
         assert await file_id.get_id("a.txt") == idx
+
+
+async def test_failed_write_to_the_database(file_watcher, monkeypatch):
+    async def fail():
+        raise OperationalError("database or disk is full")
+
+    file = Path("a.txt")
+    file.write_text("a")
+    os.utime(file, (1, 1))
+    async with serve_file_ids(file_watcher) as file_id:
+        idx = await file_id.index("a.txt")
+        watcher = file_id.watch("a.txt")
+        with monkeypatch.context() as patch:
+            patch.setattr(file_id._db, "commit", fail)
+            file.write_text("changed")
+            file_watcher.notify((Change.modified, "a.txt"))
+            assert await next_change(watcher) == (Change.modified, "a.txt")
+        file.rename("b.txt")
+        file_watcher.notify((Change.deleted, "a.txt"), (Change.added, "b.txt"))
+        await wait_for_path(file_id, idx, "b.txt")

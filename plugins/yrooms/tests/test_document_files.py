@@ -5,6 +5,7 @@ from functools import partial
 from itertools import count
 from math import inf
 from pathlib import Path
+from sqlite3 import OperationalError
 
 import pytest
 from anyio import Event, create_memory_object_stream, fail_after, move_on_after, sleep
@@ -15,9 +16,11 @@ from fps_file_watcher.file_watcher import _FileWatcher
 from fps_yrooms.config import YRoomsConfig
 from fps_yrooms.yrooms import YRoom
 from fps_ystore_sqlite.main import YStoreSQLiteModule
+from fps_ystore_sqlite.ystore import SQLiteYStore
 from jupyverse_file_watcher import Change, FileWatcher
 from jupyverse_yrooms import YRoomFactory, YRooms
 from jupyverse_ystore import YStoreFactory
+from pycrdt import Doc, Text
 
 pytestmark = pytest.mark.anyio
 
@@ -80,6 +83,7 @@ class OpenDocument:
         self.contents = contents
         self.file_id = file_id
         self._ydoc = room.jupyter_ydoc
+        self._ystore = room._ystore
 
     @property
     def content(self):
@@ -90,6 +94,11 @@ class OpenDocument:
         self._ydoc.source = value
         # like JupyterLab
         self._ydoc.dirty = True
+
+    async def read_stored_content(self):
+        ydoc = Doc()
+        await self._ystore.apply_updates(ydoc)
+        return str(ydoc.get("source", type=Text))
 
     async def wait_saved(self):
         await wait_until(lambda: not self._ydoc.dirty)
@@ -210,6 +219,21 @@ async def test_failed_save_is_tried_again_after_the_next_edit(file, file_watcher
         document.contents.write_error = None
         document.content = "edited again"
         await wait_until(lambda: file.read_text() == "edited again")
+
+
+async def test_failed_write_to_the_ystore_is_made_up_for(file, file_watcher, monkeypatch):
+    async def fail(self, data):
+        raise OperationalError("database or disk is full")
+
+    async with open_document(file, file_watcher) as document:
+        with monkeypatch.context() as patch:
+            patch.setattr(SQLiteYStore, "write", fail)
+            document.content = "edited"
+            await document.wait_saved()
+        document.content = "edited again"
+        with fail_after(10):
+            while await document.read_stored_content() != "edited again":
+                await sleep(0.01)
 
 
 async def test_file_changed_after_a_save_is_not_overwritten(file, file_watcher):
