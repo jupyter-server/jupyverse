@@ -20,6 +20,7 @@ from jupyverse_contents.models import (
     SaveContent,
 )
 from starlette.requests import Request
+from starlette.responses import FileResponse
 
 logger = structlog.get_logger()
 
@@ -104,6 +105,25 @@ class _Contents(Contents):
         format: str | None = None,
     ):
         return await self.read_content(path, bool(content), format)
+
+    async def get_file(
+        self,
+        path: str,
+        download: bool,
+        user: User,
+    ) -> Response:
+        if not await Path(path).is_file():
+            raise HTTPException(status_code=404, detail=f"File not found: {path}")
+        return FileResponse(
+            path,
+            filename=Path(path).name,
+            content_disposition_type="attachment" if download else "inline",
+            # like jupyter_server: a served HTML page must not act as the user
+            headers={
+                "Content-Security-Policy": "sandbox allow-scripts",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     async def save_content(
         self,

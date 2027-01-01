@@ -70,6 +70,14 @@ class Contents(Router, ABC):
                 return await self.get_content(path, content, user, format=format)
             return await self.get_content(path, content, user)
 
+        @router.get("/files/{path:path}")
+        async def get_file(
+            path: str,
+            download: bool = False,
+            user: User = Depends(auth.current_user(permissions={"contents": ["read"]})),
+        ) -> Response:
+            return await self.get_file(path, download, user)
+
         @router.put("/api/contents/{path:path}")
         async def save_content(
             path,
@@ -150,6 +158,15 @@ class Contents(Router, ABC):
         *,
         format: str | None = None,
     ) -> Content: ...
+
+    # not abstract, for the implementations written before it was added
+    async def get_file(
+        self,
+        path: str,
+        download: bool,
+        user: User,
+    ) -> Response:
+        raise HTTPException(status_code=501, detail="Downloading files is not supported")
 
     @abstractmethod
     async def save_content(

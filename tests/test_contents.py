@@ -261,3 +261,39 @@ async def test_get_content_implementation_without_format(tmp_path, free_tcp_port
         )
         assert response.status_code == 200
         assert response.json()["content"] == "a,b\n"
+
+
+@pytest.fixture
+async def contents_api(tmp_path, free_tcp_port, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    root_module = get_root_module(_config(free_tcp_port))
+    root_module._global_start_timeout = 10
+    async with (
+        root_module,
+        AsyncClient(base_url=f"http://127.0.0.1:{free_tcp_port}") as http,
+    ):
+        yield http
+
+
+@pytest.mark.anyio
+async def test_download_file(contents_api):
+    Path("dir").mkdir()
+    Path("dir/é.png").write_bytes(b"\x89PNG\x00")
+    response = await contents_api.get("/files/dir/é.png")
+    assert response.status_code == 200
+    assert response.content == b"\x89PNG\x00"
+    assert response.headers["content-type"] == "image/png"
+    # shown in the page, e.g. an image in a Markdown cell
+    assert response.headers["content-disposition"].startswith("inline")
+    # a page opened from there must not act as the user
+    assert response.headers["content-security-policy"] == "sandbox allow-scripts"
+
+    response = await contents_api.get("/files/dir/é.png?download=1")
+    assert response.headers["content-disposition"].startswith("attachment")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("path", ["missing.txt", "dir"])
+async def test_download_what_is_not_a_file(contents_api, path):
+    Path("dir").mkdir()
+    assert (await contents_api.get(f"/files/{path}")).status_code == 404
