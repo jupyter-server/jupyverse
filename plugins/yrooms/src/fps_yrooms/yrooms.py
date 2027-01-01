@@ -190,6 +190,8 @@ class YRoom(_YRoom):
                 model = await self._contents.read_content(file_path, False)
                 assert model.last_modified is not None
                 self._last_modified = to_datetime(model.last_modified)
+                # so that the file is recognized if it is renamed right now
+                await self._file_id.index(file_path)
             self._jupyter_ydoc.dirty = False
         self._synced_content = jupyter_ydoc_source
 
@@ -200,13 +202,15 @@ class YRoom(_YRoom):
         logger.info("Watching file", path=file_path)
         watcher = self._file_id.watch(file_path)
         task_status.started()
-        async for changes in watcher:
+        while True:
+            await anext(watcher)
             new_file_path = await self._get_file_path(self._id_of_file)
             if new_file_path is None:
                 continue
             if new_file_path != file_path:
                 # file was renamed
                 self._file_id.unwatch(file_path, watcher)
+                watcher = self._file_id.watch(new_file_path)
                 file_path = new_file_path
             await self._sync_with_file(self._read_file)
 

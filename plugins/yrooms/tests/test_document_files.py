@@ -2,6 +2,7 @@ import json
 import os
 from contextlib import asynccontextmanager
 from functools import partial
+from itertools import count
 from math import inf
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from anyio import Event, create_memory_object_stream, fail_after, move_on_after,
 from anyioutils import ResourceLock
 from fps_contents.routes import _Contents
 from fps_file_id.file_id import _FileId
+from fps_file_watcher.file_watcher import _FileWatcher
 from fps_yrooms.config import YRoomsConfig
 from fps_yrooms.yrooms import YRoom
 from fps_ystore_sqlite.main import YStoreSQLiteModule
@@ -277,3 +279,52 @@ async def test_changed_file_is_read_if_the_edit_is_undone(file, file_watcher):
         document.content = "opened"
         await wait_until(lambda: document.content == "changed outside")
         assert file.read_text() == "changed outside"
+
+
+@pytest.mark.parametrize("renamed", ["file", "folder"])
+async def test_renamed_file_is_followed(file, file_watcher, renamed):
+    Path("old").mkdir()
+    path = old_file(Path("old/a.txt"), "opened")
+    old, new = (Path("old"), Path("new")) if renamed == "folder" else (path, Path("old/b.txt"))
+    new_path = new / "a.txt" if renamed == "folder" else new
+    async with open_document(path, file_watcher) as document:
+        document.content = "edited"
+        await document.wait_saved()
+        # the file watcher has not reported the save yet
+        old.rename(new)
+        file_watcher.notify((Change.deleted, old.as_posix()), (Change.added, new.as_posix()))
+        await wait_until(lambda: document._ydoc.path == new_path.as_posix())
+        document.content = "edited again"
+        await document.wait_saved()
+        assert new_path.read_text() == "edited again"
+        assert not path.exists()
+        new_path.write_text("changed outside")
+        file_watcher.notify((Change.modified, new_path.as_posix()))
+        await wait_until(lambda: document.content == "changed outside")
+
+
+async def test_with_the_real_file_watcher(file):
+    contents = (f"changed {i}" for i in count())
+
+    async def change_until_read(path):
+        # the first changes are lost if the watcher has not started yet
+        for _ in range(20):
+            content = next(contents)
+            path.write_text(content)
+            for _ in range(20):
+                if document.content == content:
+                    return
+                await sleep(0.05)
+        raise AssertionError("change not read")
+
+    Path("folder").mkdir()
+    path = old_file(Path("folder/a.txt"), "opened")
+    async with open_document(path, _FileWatcher()) as document:
+        await change_until_read(path)
+        await sleep(0.5)
+        renamed = path.rename("folder/b.txt")
+        await wait_until(lambda: document._ydoc.path == "folder/b.txt")
+        await change_until_read(renamed)
+        renamed.unlink()
+        await sleep(0.5)
+        await change_until_read(renamed)
