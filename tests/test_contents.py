@@ -339,3 +339,24 @@ async def test_copy_errors(contents_api):
     into_itself = await contents_api.post("/api/contents/a/b", json={"copy_from": "a"})
     assert into_itself.status_code == 400
     assert list(Path("a/b").iterdir()) == []
+
+
+@pytest.mark.anyio
+async def test_rename_does_not_replace(contents_api):
+    Path("a.txt").write_bytes(b"a")
+    Path("b.txt").write_bytes(b"b")
+    response = await contents_api.patch("/api/contents/a.txt", json={"path": "b.txt"})
+    # JupyterLab then asks whether to overwrite
+    assert response.status_code == 409
+    assert Path("a.txt").read_bytes() == b"a"
+    assert Path("b.txt").read_bytes() == b"b"
+
+    for new_path in ("c.txt", "C.txt"):  # the same file on macOS and Windows
+        old_path = "a.txt" if new_path == "c.txt" else "c.txt"
+        response = await contents_api.patch(f"/api/contents/{old_path}", json={"path": new_path})
+        assert response.status_code == 200
+        assert response.json()["path"] == new_path
+    assert sorted(path.name for path in Path().iterdir() if path.suffix == ".txt") == [
+        "C.txt",
+        "b.txt",
+    ]

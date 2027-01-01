@@ -179,7 +179,11 @@ class _Contents(Contents):
         user: User,
     ):
         rename_content = RenameContent(**(await request.json()))
-        await Path(path).rename(rename_content.path)
+        src_path, dst_path = Path(path), Path(rename_content.path)
+        # it is the same file if only the case changes, on macOS and Windows
+        if await dst_path.exists() and not await dst_path.samefile(src_path):
+            raise HTTPException(status_code=409, detail=f"File already exists: {dst_path}")
+        await src_path.rename(dst_path)
         return await self.read_content(rename_content.path, False)
 
     async def read_content(
