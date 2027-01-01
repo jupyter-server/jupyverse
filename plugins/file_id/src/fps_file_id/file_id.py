@@ -91,8 +91,6 @@ class _FileId(FileId):
             return idx
 
     async def init_db(self):
-        cwd = await Path.cwd()
-        logger.info("Indexing files", cwd=str(cwd))
         async with await self._db.cursor() as cursor:
             await cursor.execute("DROP TABLE IF EXISTS fileids")
             await cursor.execute(
@@ -100,20 +98,6 @@ class _FileId(FileId):
                 "(id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, mtime REAL NOT NULL)"
             )
             await self._db.commit()
-
-            # index files
-            async for path in cwd.rglob("*"):
-                idx = uuid4().hex
-                try:
-                    mtime = (await path.stat()).st_mtime
-                except FileNotFoundError:
-                    pass
-                else:
-                    await cursor.execute(
-                        "INSERT INTO fileids VALUES (?, ?, ?)", (idx, str(path), mtime)
-                    )
-            await self._db.commit()
-            logger.info("Done indexing files", cwd=str(cwd))
 
     async def watch_files(self):
         here = await Path().absolute()
