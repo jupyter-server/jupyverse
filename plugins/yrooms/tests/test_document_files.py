@@ -35,6 +35,12 @@ class ManualFileWatcher(FileWatcher):
         self._send.send_nowait(changes)
 
 
+class Pause:
+    def __init__(self):
+        self.reached = Event()
+        self.end = Event()
+
+
 class FileContents(_Contents):
     """Contents without routes, in which a read or a write can be made to pause or fail."""
 
@@ -107,10 +113,12 @@ def old_file(path, content, mtime=1):
 
 
 @asynccontextmanager
-async def open_document(path, file_watcher, file_format="text", file_type="file"):
+async def open_document(
+    path, file_watcher, file_format="text", file_type="file", save_delay=SAVE_DELAY
+):
     stop_event = Event()
     contents = FileContents()
-    config = YRoomsConfig(document_save_delay=SAVE_DELAY)
+    config = YRoomsConfig(document_save_delay=save_delay)
     async with (
         YStoreSQLiteModule("ystore_sqlite") as ystore_sqlite,
         _FileId(file_watcher, ".fileid.db", stop_event) as file_id,
@@ -226,3 +234,46 @@ async def test_notebook_is_only_written_when_edited(file, file_watcher):
         await wait_until(lambda: document.contents.writes == 1)
         await sleep(LONG_AFTER_A_SAVE)
         assert document.contents.writes == 1
+
+
+async def test_text_typed_during_a_save_is_kept(file, file_watcher):
+    async with open_document(file, file_watcher) as document:
+        pause = document.contents.pause_after_write = Pause()
+        document.content = "edited"
+        with fail_after(10):
+            await pause.reached.wait()
+        document.content = "edited, and more"
+        file_watcher.notify((Change.modified, "a.txt"))
+        await sleep(LONG_AFTER_A_SAVE)
+        assert document.content == "edited, and more"
+        pause.end.set()
+        await wait_until(lambda: file.read_text() == "edited, and more")
+        assert document.content == "edited, and more"
+
+
+async def test_text_typed_while_the_file_is_read_is_kept(file, file_watcher):
+    async with open_document(file, file_watcher) as document:
+        pause = document.contents.pause_in_load = Pause()
+        file.write_text("changed outside")
+        file_watcher.notify((Change.modified, "a.txt"))
+        with fail_after(10):
+            await pause.reached.wait()
+        document.content = "typed"
+        # leave time for a save, which must not overlap
+        await sleep(LONG_AFTER_A_SAVE)
+        pause.end.set()
+        await sleep(LONG_AFTER_A_SAVE)
+        await wait_until(lambda: file.read_text() == "typed")
+        assert document.content == "typed"
+
+
+async def test_changed_file_is_read_if_the_edit_is_undone(file, file_watcher):
+    async with open_document(file, file_watcher, save_delay=1) as document:
+        document.content = "typed"
+        file.write_text("changed outside")
+        file_watcher.notify((Change.modified, "a.txt"))
+        # leave time to ignore the file, because the document was edited
+        await sleep(0.3)
+        document.content = "opened"
+        await wait_until(lambda: document.content == "changed outside")
+        assert file.read_text() == "changed outside"

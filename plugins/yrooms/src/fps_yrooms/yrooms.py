@@ -6,6 +6,7 @@ from typing import Any
 import structlog
 from anyio import (
     CancelScope,
+    Lock,
     sleep,
 )
 from anyio.abc import TaskStatus
@@ -50,6 +51,7 @@ class YRoom(_YRoom):
         self._id_of_file: str | None = None
         self._last_modified: datetime | None = None
         self._synced_content: Any = None
+        self._sync_lock = Lock()
         self._can_write = permissions is None or "write" in permissions.get("yjs", [])
 
     async def serve(self, client: AsyncChannel) -> None:
@@ -143,27 +145,29 @@ class YRoom(_YRoom):
 
     async def _sync_with_file(self, sync: Callable[[str], Awaitable[None]]) -> None:
         assert self._id_of_file is not None
-        file_path = await self._get_file_path(self._id_of_file)
-        if file_path is None:
-            return
-        try:
-            await sync(file_path)
-        except Exception as exception:
-            # the file may be deleted, read-only, half-written...
-            # an error here would stop the server, the next change will try again
-            self._last_modified = None
-            logger.warning(
-                "Could not synchronize document with file",
-                file_path=file_path,
-                id=self.id,
-                error=repr(exception),
-            )
+        async with self._sync_lock:
+            file_path = await self._get_file_path(self._id_of_file)
+            if file_path is None:
+                return
+            try:
+                await sync(file_path)
+            except Exception as exception:
+                # the file may be deleted, read-only, half-written...
+                # an error here would stop the server, the next change will try again
+                self._last_modified = None
+                logger.warning(
+                    "Could not synchronize document with file",
+                    file_path=file_path,
+                    id=self.id,
+                    error=repr(exception),
+                )
 
     async def _write_file(self, file_path: str) -> None:
         jupyter_ydoc_source = await self._jupyter_ydoc.aget()
         if jupyter_ydoc_source == self._synced_content:
-            # only the state of the document changed (e.g. its dirty flag), a difference
-            # with the file comes from a change in the file that is not read yet
+            # the document was not edited (e.g. only its dirty flag changed), or the edit was
+            # undone: a difference with the file comes from a change of the file
+            await self._read_file(file_path)
             return
 
         model = await self._contents.read_content(file_path, True, self._file_format, untrust=False)
@@ -214,14 +218,15 @@ class YRoom(_YRoom):
             # the file was saved by us
             return
 
-        if await self._jupyter_ydoc.aget() != self._synced_content:
+        model = await self._contents.read_content(file_path, True, self._file_format)
+        # not aget/aset, an edit could be received between them and be lost
+        if self._jupyter_ydoc.get() != self._synced_content:
             # the document was changed too, and it is what the users see
             self._schedule_write_to_file()
             return
 
-        model = await self._contents.read_content(file_path, True, self._file_format)
-        await self._jupyter_ydoc.aset(model.content)
-        self._synced_content = await self._jupyter_ydoc.aget()
+        self._jupyter_ydoc.set(model.content)
+        self._synced_content = self._jupyter_ydoc.get()
         self._jupyter_ydoc.dirty = False
         logger.info("Document read from file", file_path=file_path, id=self.id)
         await self._ystore.encode_state_as_update(self._doc)
