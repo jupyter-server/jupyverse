@@ -32,6 +32,19 @@ class Contents(Router, ABC):
         ) -> Checkpoint:
             return await self.create_checkpoint(path, user)
 
+        # before the route for creating files, which would match too
+        @router.post(
+            "/api/contents/{path:path}/checkpoints/{checkpoint_id}",
+            status_code=204,
+        )
+        async def restore_checkpoint(
+            path: str,
+            checkpoint_id: str,
+            user: User = Depends(auth.current_user(permissions={"contents": ["write"]})),
+        ) -> Response:
+            await self.restore_checkpoint(path, checkpoint_id, user)
+            return Response(status_code=204)
+
         @router.post(
             "/api/contents{path:path}",
             status_code=201,
@@ -125,6 +138,15 @@ class Contents(Router, ABC):
         path,
         user: User,
     ) -> Checkpoint: ...
+
+    # not abstract, for the implementations written before it was added
+    async def restore_checkpoint(
+        self,
+        path: str,
+        checkpoint_id: str,
+        user: User,
+    ) -> None:
+        raise HTTPException(status_code=501, detail="Restoring checkpoints is not supported")
 
     @abstractmethod
     async def create_content(

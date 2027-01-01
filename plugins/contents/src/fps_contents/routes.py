@@ -33,7 +33,7 @@ class _Contents(Contents):
         user: User,
     ):
         src_path = Path(path)
-        dst_path = Path(".ipynb_checkpoints") / f"{src_path.stem}-checkpoint{src_path.suffix}"
+        dst_path = _checkpoint_path(src_path)
         try:
             await dst_path.parent.mkdir(exist_ok=True)
             await to_thread.run_sync(shutil.copyfile, src_path, dst_path)
@@ -42,6 +42,21 @@ class _Contents(Contents):
             return []
         mtime = await get_file_modification_time(dst_path)
         return Checkpoint(**{"id": "checkpoint", "last_modified": mtime})
+
+    async def restore_checkpoint(
+        self,
+        path: str,
+        checkpoint_id: str,
+        user: User,
+    ) -> None:
+        dst_path = Path(path)
+        src_path = _checkpoint_path(dst_path)
+        if checkpoint_id != "checkpoint" or not await src_path.exists():
+            raise HTTPException(status_code=404, detail=f"Checkpoint not found: {checkpoint_id}")
+        # writing can never be cancelled, otherwise it would corrupt the file
+        with CancelScope(shield=True):
+            async with self.file_lock(path):
+                await to_thread.run_sync(shutil.copyfile, src_path, dst_path)
 
     async def create_content(
         self,
@@ -62,7 +77,7 @@ class _Contents(Contents):
                 encoding="utf-8",
             )
             src_path = available_path
-            dst_path = Path(".ipynb_checkpoints") / f"{src_path.stem}-checkpoint{src_path.suffix}"
+            dst_path = _checkpoint_path(src_path)
             try:
                 await dst_path.parent.mkdir(exist_ok=True)
                 await to_thread.run_sync(shutil.copyfile, src_path, dst_path)
@@ -110,7 +125,7 @@ class _Contents(Contents):
         user: User,
     ):
         src_path = Path(path)
-        dst_path = Path(".ipynb_checkpoints") / f"{src_path.stem}-checkpoint{src_path.suffix}"
+        dst_path = _checkpoint_path(src_path)
         if not await dst_path.exists():
             return []
         mtime = await get_file_modification_time(dst_path)
@@ -335,6 +350,10 @@ async def get_available_path(path: Path, sep: str = "") -> Path:
         available_path = directory / (name.stem + i_str + name.suffix)
         if not await available_path.exists():
             return available_path
+
+
+def _checkpoint_path(path: Path) -> Path:
+    return Path(".ipynb_checkpoints") / f"{path.stem}-checkpoint{path.suffix}"
 
 
 async def get_file_modification_time(path: Path):

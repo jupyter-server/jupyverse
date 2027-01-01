@@ -360,3 +360,17 @@ async def test_rename_does_not_replace(contents_api):
         "C.txt",
         "b.txt",
     ]
+
+
+@pytest.mark.anyio
+async def test_restore_checkpoint(contents_api):
+    Path("a.txt").write_bytes(b"saved")
+    url = "/api/contents/a.txt/checkpoints"
+    assert (await contents_api.post(f"{url}/checkpoint")).status_code == 404
+    checkpoint = (await contents_api.post(url)).json()
+    Path("a.txt").write_bytes(b"changed")
+    assert (await contents_api.post(f"{url}/other")).status_code == 404
+    assert Path("a.txt").read_bytes() == b"changed"
+    response = await contents_api.post(f"{url}/{checkpoint['id']}")
+    assert response.status_code == 204
+    assert Path("a.txt").read_bytes() == b"saved"
