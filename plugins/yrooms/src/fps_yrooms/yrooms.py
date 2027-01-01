@@ -160,8 +160,13 @@ class YRoom(_YRoom):
             )
 
     async def _write_file(self, file_path: str) -> None:
-        model = await self._contents.read_content(file_path, True, self._file_format, untrust=False)
         jupyter_ydoc_source = await self._jupyter_ydoc.aget()
+        if jupyter_ydoc_source == self._synced_content:
+            # only the state of the document changed (e.g. its dirty flag), a difference
+            # with the file comes from a change in the file that is not read yet
+            return
+
+        model = await self._contents.read_content(file_path, True, self._file_format, untrust=False)
         if model.content != jupyter_ydoc_source:
             # don't save if not needed
             # this also prevents the dirty flag from bouncing between windows of

@@ -200,3 +200,29 @@ async def test_failed_save_is_tried_again_after_the_next_edit(file, file_watcher
         document.contents.write_error = None
         document.content = "edited again"
         await wait_until(lambda: file.read_text() == "edited again")
+
+
+async def test_file_changed_after_a_save_is_not_overwritten(file, file_watcher):
+    async with open_document(file, file_watcher) as document:
+        document.content = "edited"
+        await document.wait_saved()
+        file.write_text("changed outside")
+        # the file watcher has not reported the change yet
+        await sleep(LONG_AFTER_A_SAVE)
+        assert file.read_text() == "changed outside"
+        file_watcher.notify((Change.modified, "a.txt"))
+        await wait_until(lambda: document.content == "changed outside")
+        await sleep(LONG_AFTER_A_SAVE)
+        assert file.read_text() == "changed outside"
+
+
+async def test_notebook_is_only_written_when_edited(file, file_watcher):
+    # saving removes orig_nbformat from the file, not from the document
+    path = old_file(Path("a.ipynb"), json.dumps(notebook("opened", orig_nbformat=4)))
+    async with open_document(path, file_watcher, "json", "notebook") as document:
+        await sleep(LONG_AFTER_A_SAVE)
+        assert document.contents.writes == 0
+        document.content = notebook("edited", orig_nbformat=4)
+        await wait_until(lambda: document.contents.writes == 1)
+        await sleep(LONG_AFTER_A_SAVE)
+        assert document.contents.writes == 1
