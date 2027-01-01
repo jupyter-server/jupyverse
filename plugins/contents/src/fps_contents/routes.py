@@ -2,6 +2,7 @@ import base64
 import json
 import mimetypes
 import os
+import re
 import shutil
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -20,6 +21,7 @@ from jupyverse_contents.models import (
     SaveContent,
 )
 from starlette.requests import Request
+from starlette.responses import FileResponse
 
 logger = structlog.get_logger()
 
@@ -31,7 +33,7 @@ class _Contents(Contents):
         user: User,
     ):
         src_path = Path(path)
-        dst_path = Path(".ipynb_checkpoints") / f"{src_path.stem}-checkpoint{src_path.suffix}"
+        dst_path = _checkpoint_path(src_path)
         try:
             await dst_path.parent.mkdir(exist_ok=True)
             await to_thread.run_sync(shutil.copyfile, src_path, dst_path)
@@ -41,13 +43,32 @@ class _Contents(Contents):
         mtime = await get_file_modification_time(dst_path)
         return Checkpoint(**{"id": "checkpoint", "last_modified": mtime})
 
+    async def restore_checkpoint(
+        self,
+        path: str,
+        checkpoint_id: str,
+        user: User,
+    ) -> None:
+        dst_path = Path(path)
+        src_path = _checkpoint_path(dst_path)
+        if checkpoint_id != "checkpoint" or not await src_path.exists():
+            raise HTTPException(status_code=404, detail=f"Checkpoint not found: {checkpoint_id}")
+        # writing can never be cancelled, otherwise it would corrupt the file
+        with CancelScope(shield=True):
+            async with self.file_lock(path):
+                await to_thread.run_sync(shutil.copyfile, src_path, dst_path)
+
     async def create_content(
         self,
         path: str | None,
         request: Request,
         user: User,
     ):
-        create_content = CreateContent(**(await request.json()))
+        body = await request.json()
+        if "copy_from" in body:
+            return await self._copy_content(body["copy_from"], path or "")
+
+        create_content = CreateContent(**body)
         content_path = Path(create_content.path)
         if create_content.type == "notebook":
             available_path = await get_available_path(content_path / "Untitled.ipynb")
@@ -56,7 +77,7 @@ class _Contents(Contents):
                 encoding="utf-8",
             )
             src_path = available_path
-            dst_path = Path(".ipynb_checkpoints") / f"{src_path.stem}-checkpoint{src_path.suffix}"
+            dst_path = _checkpoint_path(src_path)
             try:
                 await dst_path.parent.mkdir(exist_ok=True)
                 await to_thread.run_sync(shutil.copyfile, src_path, dst_path)
@@ -76,6 +97,21 @@ class _Contents(Contents):
 
         return await self.read_content(available_path, False)
 
+    async def _copy_content(self, from_path: str, to_directory: str) -> Content:
+        src_path = Path(from_path.lstrip("/"))
+        directory = Path(to_directory.lstrip("/"))
+        if not await src_path.exists():
+            raise HTTPException(status_code=404, detail=f"File not found: {from_path}")
+        is_dir = await src_path.is_dir()
+        if is_dir and (await directory.resolve()).is_relative_to(await src_path.resolve()):
+            raise HTTPException(status_code=400, detail=f"Cannot copy {from_path} into itself")
+
+        # the copy of a copy is not named "-Copy1-Copy1"
+        name = re.sub(r"-Copy\d*$", "", src_path.stem) + src_path.suffix
+        dst_path = await get_available_path(directory / name, sep="-Copy")
+        await to_thread.run_sync(shutil.copytree if is_dir else shutil.copyfile, src_path, dst_path)
+        return await self.read_content(dst_path, False)
+
     async def get_root_content(
         self,
         content: int,
@@ -89,7 +125,7 @@ class _Contents(Contents):
         user: User,
     ):
         src_path = Path(path)
-        dst_path = Path(".ipynb_checkpoints") / f"{src_path.stem}-checkpoint{src_path.suffix}"
+        dst_path = _checkpoint_path(src_path)
         if not await dst_path.exists():
             return []
         mtime = await get_file_modification_time(dst_path)
@@ -104,6 +140,25 @@ class _Contents(Contents):
         format: str | None = None,
     ):
         return await self.read_content(path, bool(content), format)
+
+    async def get_file(
+        self,
+        path: str,
+        download: bool,
+        user: User,
+    ) -> Response:
+        if not await Path(path).is_file():
+            raise HTTPException(status_code=404, detail=f"File not found: {path}")
+        return FileResponse(
+            path,
+            filename=Path(path).name,
+            content_disposition_type="attachment" if download else "inline",
+            # like jupyter_server: a served HTML page must not act as the user
+            headers={
+                "Content-Security-Policy": "sandbox allow-scripts",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     async def save_content(
         self,
@@ -139,7 +194,11 @@ class _Contents(Contents):
         user: User,
     ):
         rename_content = RenameContent(**(await request.json()))
-        await Path(path).rename(rename_content.path)
+        src_path, dst_path = Path(path), Path(rename_content.path)
+        # it is the same file if only the case changes, on macOS and Windows
+        if await dst_path.exists() and not await dst_path.samefile(src_path):
+            raise HTTPException(status_code=409, detail=f"File already exists: {dst_path}")
+        await src_path.rename(dst_path)
         return await self.read_content(rename_content.path, False)
 
     async def read_content(
@@ -291,6 +350,10 @@ async def get_available_path(path: Path, sep: str = "") -> Path:
         available_path = directory / (name.stem + i_str + name.suffix)
         if not await available_path.exists():
             return available_path
+
+
+def _checkpoint_path(path: Path) -> Path:
+    return Path(".ipynb_checkpoints") / f"{path.stem}-checkpoint{path.suffix}"
 
 
 async def get_file_modification_time(path: Path):

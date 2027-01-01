@@ -32,6 +32,19 @@ class Contents(Router, ABC):
         ) -> Checkpoint:
             return await self.create_checkpoint(path, user)
 
+        # before the route for creating files, which would match too
+        @router.post(
+            "/api/contents/{path:path}/checkpoints/{checkpoint_id}",
+            status_code=204,
+        )
+        async def restore_checkpoint(
+            path: str,
+            checkpoint_id: str,
+            user: User = Depends(auth.current_user(permissions={"contents": ["write"]})),
+        ) -> Response:
+            await self.restore_checkpoint(path, checkpoint_id, user)
+            return Response(status_code=204)
+
         @router.post(
             "/api/contents{path:path}",
             status_code=201,
@@ -69,6 +82,14 @@ class Contents(Router, ABC):
             if get_content_takes_format:
                 return await self.get_content(path, content, user, format=format)
             return await self.get_content(path, content, user)
+
+        @router.get("/files/{path:path}")
+        async def get_file(
+            path: str,
+            download: bool = False,
+            user: User = Depends(auth.current_user(permissions={"contents": ["read"]})),
+        ) -> Response:
+            return await self.get_file(path, download, user)
 
         @router.put("/api/contents/{path:path}")
         async def save_content(
@@ -118,6 +139,15 @@ class Contents(Router, ABC):
         user: User,
     ) -> Checkpoint: ...
 
+    # not abstract, for the implementations written before it was added
+    async def restore_checkpoint(
+        self,
+        path: str,
+        checkpoint_id: str,
+        user: User,
+    ) -> None:
+        raise HTTPException(status_code=501, detail="Restoring checkpoints is not supported")
+
     @abstractmethod
     async def create_content(
         self,
@@ -150,6 +180,15 @@ class Contents(Router, ABC):
         *,
         format: str | None = None,
     ) -> Content: ...
+
+    # not abstract, for the implementations written before it was added
+    async def get_file(
+        self,
+        path: str,
+        download: bool,
+        user: User,
+    ) -> Response:
+        raise HTTPException(status_code=501, detail="Downloading files is not supported")
 
     @abstractmethod
     async def save_content(

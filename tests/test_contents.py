@@ -261,3 +261,116 @@ async def test_get_content_implementation_without_format(tmp_path, free_tcp_port
         )
         assert response.status_code == 200
         assert response.json()["content"] == "a,b\n"
+
+
+@pytest.fixture
+async def contents_api(tmp_path, free_tcp_port, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    root_module = get_root_module(_config(free_tcp_port))
+    root_module._global_start_timeout = 10
+    async with (
+        root_module,
+        AsyncClient(base_url=f"http://127.0.0.1:{free_tcp_port}") as http,
+    ):
+        yield http
+
+
+@pytest.mark.anyio
+async def test_download_file(contents_api):
+    Path("dir").mkdir()
+    Path("dir/é.png").write_bytes(b"\x89PNG\x00")
+    response = await contents_api.get("/files/dir/é.png")
+    assert response.status_code == 200
+    assert response.content == b"\x89PNG\x00"
+    assert response.headers["content-type"] == "image/png"
+    # shown in the page, e.g. an image in a Markdown cell
+    assert response.headers["content-disposition"].startswith("inline")
+    # a page opened from there must not act as the user
+    assert response.headers["content-security-policy"] == "sandbox allow-scripts"
+
+    response = await contents_api.get("/files/dir/é.png?download=1")
+    assert response.headers["content-disposition"].startswith("attachment")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("path", ["missing.txt", "dir"])
+async def test_download_what_is_not_a_file(contents_api, path):
+    Path("dir").mkdir()
+    assert (await contents_api.get(f"/files/{path}")).status_code == 404
+
+
+@pytest.mark.anyio
+async def test_copy_file(contents_api):
+    Path("dir").mkdir()
+    Path("a.bin").write_bytes(b"\x00\xff")
+
+    async def copy(source, directory):
+        response = await contents_api.post(f"/api/contents/{directory}", json={"copy_from": source})
+        assert response.status_code == 201
+        path = response.json()["path"]
+        assert Path(path).read_bytes() == b"\x00\xff"
+        return path
+
+    # same names as in Jupyter Server
+    assert await copy("a.bin", "dir") == "dir/a.bin"
+    assert await copy("a.bin", "") == "a-Copy1.bin"
+    assert await copy("a.bin", "") == "a-Copy2.bin"
+    assert await copy("a-Copy1.bin", "") == "a-Copy3.bin"
+    assert await copy("/a.bin", "dir") == "dir/a-Copy1.bin"
+
+
+@pytest.mark.anyio
+async def test_copy_directory(contents_api):
+    Path("a/b").mkdir(parents=True)
+    Path("a/b/c.txt").write_bytes(b"c")
+    response = await contents_api.post("/api/contents/", json={"copy_from": "a"})
+    assert response.status_code == 201
+    assert response.json()["path"] == "a-Copy1"
+    assert response.json()["type"] == "directory"
+    assert Path("a-Copy1/b/c.txt").read_bytes() == b"c"
+
+
+@pytest.mark.anyio
+async def test_copy_errors(contents_api):
+    Path("a/b").mkdir(parents=True)
+    missing = await contents_api.post("/api/contents/", json={"copy_from": "missing"})
+    assert missing.status_code == 404
+    # would copy the copy, and so on
+    into_itself = await contents_api.post("/api/contents/a/b", json={"copy_from": "a"})
+    assert into_itself.status_code == 400
+    assert list(Path("a/b").iterdir()) == []
+
+
+@pytest.mark.anyio
+async def test_rename_does_not_replace(contents_api):
+    Path("a.txt").write_bytes(b"a")
+    Path("b.txt").write_bytes(b"b")
+    response = await contents_api.patch("/api/contents/a.txt", json={"path": "b.txt"})
+    # JupyterLab then asks whether to overwrite
+    assert response.status_code == 409
+    assert Path("a.txt").read_bytes() == b"a"
+    assert Path("b.txt").read_bytes() == b"b"
+
+    for new_path in ("c.txt", "C.txt"):  # the same file on macOS and Windows
+        old_path = "a.txt" if new_path == "c.txt" else "c.txt"
+        response = await contents_api.patch(f"/api/contents/{old_path}", json={"path": new_path})
+        assert response.status_code == 200
+        assert response.json()["path"] == new_path
+    assert sorted(path.name for path in Path().iterdir() if path.suffix == ".txt") == [
+        "C.txt",
+        "b.txt",
+    ]
+
+
+@pytest.mark.anyio
+async def test_restore_checkpoint(contents_api):
+    Path("a.txt").write_bytes(b"saved")
+    url = "/api/contents/a.txt/checkpoints"
+    assert (await contents_api.post(f"{url}/checkpoint")).status_code == 404
+    checkpoint = (await contents_api.post(url)).json()
+    Path("a.txt").write_bytes(b"changed")
+    assert (await contents_api.post(f"{url}/other")).status_code == 404
+    assert Path("a.txt").read_bytes() == b"changed"
+    response = await contents_api.post(f"{url}/{checkpoint['id']}")
+    assert response.status_code == 204
+    assert Path("a.txt").read_bytes() == b"saved"
